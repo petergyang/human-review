@@ -323,3 +323,70 @@ test("a pasted image lands at the caret once the chrome confirms where it was sa
   assert.equal(row.before, "Before the image.");
   assert.match(row.after_html, /<img src="assets\/design-paste-1\.png"/);
 });
+
+/**
+ * Chrome's Enter at the end of a list item: a fresh, empty <li> after it, with
+ * the caret inside. Then each keystroke types into it.
+ */
+function pressEnterAtEnd(window, item) {
+  const fresh = window.document.createElement("li");
+  item.after(fresh);
+  const sel = window.getSelection();
+  const range = window.document.createRange();
+  range.setStart(fresh, 0);
+  range.collapse(true);
+  sel.removeAllRanges();
+  sel.addRange(range);
+  fresh.dispatchEvent(new window.Event("input", { bubbles: true }));
+  return fresh;
+}
+function typeInto(window, el, text) {
+  const caretAtEnd = () => {
+    const sel = window.getSelection();
+    const range = window.document.createRange();
+    range.selectNodeContents(el);
+    range.collapse(false);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  };
+  for (const ch of text) {
+    caretAtEnd();
+    el.dispatchEvent(new window.Event("beforeinput", { bubbles: true }));
+    el.textContent += ch;
+    caretAtEnd();
+    el.dispatchEvent(new window.Event("input", { bubbles: true }));
+  }
+}
+
+test("a bullet added mid-list reports as its own inserted row, not over the sibling at its position", { skip }, async () => {
+  const { window, document, posts, fromChrome } = await bootSdk("<h2>Apps</h2><ul><li>Claude step.</li><li>Grok step.</li></ul>");
+  const [claude] = document.querySelectorAll("li");
+  const fresh = pressEnterAtEnd(window, claude);
+  typeInto(window, fresh, "Gemini step.");
+  fromChrome({ type: "eh:flush" });
+  const edits = posts.filter((m) => m.type === "eh:edit");
+  assert.equal(edits.length, 1, "one row: no empty Document body row, and Grok is untouched");
+  const [row] = edits;
+  assert.equal(row.kind, "inserted");
+  assert.equal(row.label, "Apps · new li 1");
+  assert.equal(row.after, "Gemini step.");
+  assert.equal(row.before, "");
+  assert.equal(row.inserted_after, "Claude step.");
+  assert.equal(row.inserted_before, "Grok step.");
+});
+
+test("editing an existing bullet after inserting one still reports under that bullet's own label", { skip }, async () => {
+  const { window, document, posts, fromChrome } = await bootSdk("<h2>Apps</h2><ul><li>Claude step.</li><li>Grok step.</li></ul>");
+  const [claude, grok] = document.querySelectorAll("li");
+  const fresh = pressEnterAtEnd(window, claude);
+  typeInto(window, fresh, "Gemini.");
+  typeInto(window, grok, "!");
+  fromChrome({ type: "eh:flush" });
+  assert.deepEqual(
+    rows(posts).map(({ label, kind, before, after }) => [label, kind, before, after]),
+    [
+      ["Apps · new li 1", "inserted", "", "Gemini."],
+      ["Apps · li 2", "edited", "Grok step.", "Grok step.!"],
+    ]
+  );
+});

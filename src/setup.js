@@ -93,8 +93,11 @@ Markdown source, keeping its syntax. There is no reply channel; the user sees
 your work when the page reloads. For a localhost page, direct edits and deletions
 arrive with \`kind: "url"\`; find and update the matching MDX, TSX, template, or
 component source. Never write the rendered HTTP response over project source.
-A page with \`edits_saved: true\` already has those edits on disk: re-read the
-file and make targeted changes only, never regenerate it from an older copy.
+A page with \`edits_saved: true\` already has those edits on disk: leave those
+rows alone, re-read the file, and make targeted changes only for comments
+(never regenerate it from an older copy). Honor \`kind: "inserted"\`, \`"moved"\`,
+\`"deleted"\`, \`formatting_only: true\` (apply \`after_html\`), and pasted images
+(\`assets/\` or \`staged_assets\` before \`--ack\`).
 `;
 
 const BLOCK_START = "<!-- human-review:start -->";
@@ -162,10 +165,6 @@ export function installSkills(cwd, { global: isGlobal = false, home = os.homedir
   }
 
   done.push("", `Agents will be told to run: ${cmd}`);
-  if (cmd.startsWith("npx")) {
-    done.push("Heads up: npx only works once human-review is published. Run `npm link` in the");
-    done.push("human-review folder first if you want to use it locally, then re-run setup.");
-  }
-  done.push("Any other agent works too — see the JSON contract in the README.");
+  done.push("Any other agent works too — see src/SKILL.md for the JSON contract.");
   return done;
 }
