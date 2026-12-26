@@ -407,6 +407,7 @@ export function createServer() {
           ...(e.before_html !== undefined && e.before_html !== e.before ? { before_html: e.before_html } : {}),
           ...(e.after_html !== undefined && e.after_html !== e.after ? { after_html: e.after_html } : {}),
           ...(e.kind === "moved" ? { moved_after: e.moved_after || "", moved_before: e.moved_before || "" } : {}),
+          ...(e.kind === "inserted" ? { inserted_after: e.inserted_after || "", inserted_before: e.inserted_before || "" } : {}),
           ...(Array.isArray(e.staged_assets) && e.staged_assets.length ? { staged_assets: e.staged_assets } : {}),
           ...(e.truncated ? { truncated: true } : {}),
         })),
@@ -990,7 +991,7 @@ export function createServer() {
         if (action === "edit" && req.method === "POST") {
           const body = await readBody(req);
           const label = String(body.label || "Document");
-          const kind = body.kind === "deleted" ? "deleted" : body.kind === "moved" ? "moved" : "edited";
+          const kind = ["deleted", "moved", "inserted"].includes(body.kind) ? body.kind : "edited";
           let truncated = false;
           const cap = (s) => {
             if (typeof s !== "string") return undefined;
@@ -1019,6 +1020,7 @@ export function createServer() {
           const fields = [cap(body.before), cap(body.after), cap(body.before_html), cap(body.after_html)];
           const extra = {
             ...(kind === "moved" ? { moved_after: cap(body.moved_after) || "", moved_before: cap(body.moved_before) || "" } : {}),
+            ...(kind === "inserted" ? { inserted_after: cap(body.inserted_after) || "", inserted_before: cap(body.inserted_before) || "" } : {}),
             ...(stagedAssets.length ? { staged_assets: stagedAssets } : {}),
             ...(truncated ? { truncated: true } : {}),
           };
@@ -1029,7 +1031,7 @@ export function createServer() {
         // Undo of a delete or move: the block is back where it was.
         if (action === "edit" && req.method === "DELETE") {
           const body = await readBody(req);
-          const kind = body.kind === "deleted" ? "deleted" : body.kind === "moved" ? "moved" : "edited";
+          const kind = ["deleted", "moved", "inserted"].includes(body.kind) ? body.kind : "edited";
           store.removeEdit(key, String(body.label || ""), kind);
           return json(res, 200, { page: pageState(key) });
         }
