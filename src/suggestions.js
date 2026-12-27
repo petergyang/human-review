@@ -35,7 +35,7 @@ export function renderSuggestions({ checks, open, status, mark, lead = () => "",
   const $ = (id) => document.getElementById(id);
   $("suggested").hidden = !checks.length;
   const done = checks.filter((c) => status(c)).length;
-  $("checksCount").textContent = open >= 0 ? `${open + 1} of ${checks.length}` : `${done} of ${checks.length} done`;
+  $("checksCount").textContent = open >= 0 ? `${open + 1} of ${checks.length}` : `${done} of ${checks.length} answered`;
   $("prevCheck").disabled = open <= 0;
   $("nextCheck").disabled = open === checks.length - 1;
   $("checkList").replaceChildren(
