@@ -692,7 +692,8 @@ function openElementCompose(container) {
   post("eh:compose", {
     kind: "element",
     quote: container.label,
-    anchor: { selector: cssPath(container.el), label: container.label },
+    // What the reviewer sees: the block's own first words, not "p 3".
+    anchor: { selector: cssPath(container.el), label: container.label, text: container.authored ? container.label : clip(container.el.textContent || container.el.alt, 60) },
   });
 }
 
@@ -784,11 +785,11 @@ function boot() {
   const style = document.createElement("style");
   style.setAttribute("data-eh-sdk", "");
   style.textContent = `
-    mark[${MARK_ATTR}] { background: rgba(245,196,0,.32); border-radius: 2px; color: inherit; cursor: pointer; }
-    mark[${MARK_ATTR}]:hover { background: rgba(243,176,0,.5); }
-    mark[${MARK_ATTR}].eh-active { background: rgba(255,180,0,.55); }
+    mark[${MARK_ATTR}] { background: rgba(150,140,255,.34); border-radius: 2px; color: inherit; cursor: pointer; }
+    mark[${MARK_ATTR}]:hover { background: rgba(150,140,255,.5); }
+    mark[${MARK_ATTR}].eh-active { background: rgba(150,140,255,.62); }
     body[contenteditable]:focus { outline: none; }
-    ::selection { background: rgba(245,196,0,.42); }
+    ::selection { background: rgba(150,140,255,.42); }
   `;
   document.head.appendChild(style);
 

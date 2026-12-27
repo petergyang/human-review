@@ -1,184 +1,147 @@
 #!/usr/bin/env node
 import fs from "node:fs";
-import http from "node:http";
 import path from "node:path";
-import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { canonicalTarget, ensureStateDir, SERVER_PROTOCOL, serverPath, statePath, targetKey } from "./paths.js";
-import { installSkills, shellQuote } from "./setup.js";
+import { ensureServer, openBrowser, pollOnce, readStatus, request } from "./client.js";
+import { runMcpServer } from "./mcp.js";
+import { canonicalTarget } from "./paths.js";
+import { installSkills, mcpConfigSnippet, shellQuote } from "./setup.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const pkg = JSON.parse(fs.readFileSync(path.join(here, "..", "package.json"), "utf8"));
 
 const HELP = `human-review ${pkg.version}
 
-  human-review <file-or-localhost-url> Open a file or localhost page for review
+  human-review <target> [options]     Open a doc, localhost URL, video, image, or photo folder for review
+      --mode <docs|video|photo>    Override automatic stage detection
+      --title <text>               Display title for the review header
+      --scenes <file.json>         Video scene bands JSON file
+      --checks <file.json>         Suggestions to review, for a video or photos
+      --no-open                    Start the session and print the URL without opening a browser
   human-review poll <target>          Block until the user hits Send, then print the batch as JSON
       --ack                        Acknowledge the last batch, then wait for the next
       --timeout <secs>             Give up with {"status":"timeout"} after this long (default: wait for Send)
   human-review status <target>        Report whether feedback is waiting, without blocking
-  human-review setup                  Teach Claude Code / Codex how to use human-review
-  human-review setup --global         ...for every project, not just this one
+  human-review ack <target>           Acknowledge the latest feedback batch without blocking
+  human-review mcp                    Run the stdio MCP server (for Claude, Codex, Antigravity, Cursor)
+  human-review setup [options]        Install skills for Claude Code, Codex, and shared agents
+      --global, -g                 Install globally instead of only in this project
+      --only <list>                Pick modular skills: docs, video, photo, human-review, or all
+      --mcp                        Print the ready-to-paste MCP server config JSON
 
 Everything runs locally. No account, no cloud, no database.
 `;
 
-// --------------------------------------------------------------- server glue
+// ------------------------------------------------------------------ helpers
 
-function readServerRecord() {
+function readJsonFlag(filePath, label) {
+  let raw;
   try {
-    return JSON.parse(fs.readFileSync(serverPath(), "utf8"));
-  } catch {
-    return null;
+    raw = fs.readFileSync(path.resolve(filePath), "utf8");
+  } catch (err) {
+    throw new Error(`Could not read ${label} file ${filePath}: ${err.message}`);
   }
-}
-
-function request(server, options, body) {
-  const port = typeof server === "number" ? server : server.port;
-  const token = typeof server === "number" ? "" : server.token || "";
-  return new Promise((resolve, reject) => {
-    const req = http.request(
-      {
-        host: "127.0.0.1",
-        port,
-        ...options,
-        headers: { ...(token ? { "x-human-review-token": token } : {}), ...(options.headers || {}) },
-      },
-      (res) => {
-        let raw = "";
-        res.setEncoding("utf8");
-        res.on("data", (chunk) => {
-          raw += chunk;
-        });
-        res.on("end", () => resolve({ status: res.statusCode, raw }));
-      }
-    );
-    req.on("error", reject);
-    if (options.timeout) req.setTimeout(options.timeout, () => req.destroy(new Error("timeout")));
-    if (body) req.write(JSON.stringify(body));
-    req.end();
-  });
-}
-
-async function alive(port) {
+  let parsed;
   try {
-    const res = await request(port, { method: "GET", path: "/health", timeout: 1200 });
-    return res.status === 200;
+    parsed = JSON.parse(raw);
   } catch {
-    return false;
+    throw new Error(`Invalid JSON in ${label} file ${filePath}`);
   }
+  if (Array.isArray(parsed)) return parsed;
+  if (parsed && Array.isArray(parsed[label])) return parsed[label];
+  throw new Error(`${label} file must contain a JSON array or {"${label}": [...]}`);
 }
 
-async function ensureServer() {
-  ensureStateDir();
-  const saved = readServerRecord();
-  if (saved?.protocol === SERVER_PROTOCOL && saved.port && (await alive(saved.port))) return saved;
-
-  const child = spawn(process.execPath, [path.join(here, "server-entry.js")], {
-    detached: true,
-    stdio: "ignore",
-  });
-  child.unref();
-
-  for (let attempt = 0; attempt < 60; attempt += 1) {
-    await new Promise((r) => setTimeout(r, 100));
-    const record = readServerRecord();
-    // Same protocol gate as above: a still-running server from an older
-    // version answers /health too, and must not be adopted here.
-    if (record?.protocol === SERVER_PROTOCOL && record.port && (await alive(record.port))) return record;
+function parseOpenArgs(args) {
+  const parsed = { target: "", mode: "", title: "", scenesFile: "", checksFile: "", fps: 0, openBrowser: true };
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--mode") parsed.mode = String(args[(i += 1)] || "");
+    else if (arg.startsWith("--mode=")) parsed.mode = arg.slice("--mode=".length);
+    else if (arg === "--title") parsed.title = String(args[(i += 1)] || "");
+    else if (arg.startsWith("--title=")) parsed.title = arg.slice("--title=".length);
+    else if (arg === "--scenes") parsed.scenesFile = String(args[(i += 1)] || "");
+    else if (arg.startsWith("--scenes=")) parsed.scenesFile = arg.slice("--scenes=".length);
+    else if (arg === "--checks") parsed.checksFile = String(args[(i += 1)] || "");
+    else if (arg.startsWith("--checks=")) parsed.checksFile = arg.slice("--checks=".length);
+    else if (arg === "--fps") parsed.fps = Number(args[(i += 1)]);
+    else if (arg.startsWith("--fps=")) parsed.fps = Number(arg.slice("--fps=".length));
+    else if (arg === "--no-open") parsed.openBrowser = false;
+    else if (!arg.startsWith("-") && !parsed.target) parsed.target = arg;
   }
-  throw new Error("Could not start the local human-review server.");
+  return parsed;
 }
 
-function openBrowser(url) {
-  const command =
-    process.platform === "darwin" ? ["open", [url]] : process.platform === "win32" ? ["cmd", ["/c", "start", "", url]] : ["xdg-open", [url]];
-  const child = spawn(command[0], command[1], { detached: true, stdio: "ignore" });
-  // A missing opener (headless Linux without xdg-open) surfaces as an async
-  // 'error' event, not a throw. Printing the URL below is the fallback.
-  child.on("error", () => {});
-  child.unref();
+function parsePollArgs(rest) {
+  const parsed = { file: "", ack: false, timeoutSecs: 0 };
+  let sawTimeout = false;
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (arg === "--ack") parsed.ack = true;
+    else if (arg === "--timeout") {
+      sawTimeout = true;
+      parsed.timeoutSecs = Number(rest[(i += 1)]);
+    } else if (arg.startsWith("--timeout=")) {
+      sawTimeout = true;
+      parsed.timeoutSecs = Number(arg.slice("--timeout=".length));
+    } else if (!arg.startsWith("-") && !parsed.file) parsed.file = arg;
+  }
+  if (sawTimeout && (!Number.isFinite(parsed.timeoutSecs) || parsed.timeoutSecs <= 0)) {
+    throw new Error("--timeout wants a number of seconds, e.g. --timeout 300");
+  }
+  return parsed;
+}
+
+function parseSetupArgs(rest) {
+  const parsed = { global: false, only: null, mcp: false };
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (arg === "--global" || arg === "-g") parsed.global = true;
+    else if (arg === "--mcp") parsed.mcp = true;
+    else if (arg === "--only" || arg === "--skills") parsed.only = String(rest[(i += 1)] || "");
+    else if (arg.startsWith("--only=")) parsed.only = arg.slice("--only=".length);
+    else if (arg.startsWith("--skills=")) parsed.only = arg.slice("--skills=".length);
+  }
+  return parsed;
 }
 
 // ------------------------------------------------------------------ commands
 
-async function openCommand(input) {
-  const target = canonicalTarget(input);
+async function openCommand(args) {
+  const opts = parseOpenArgs(args);
+  if (!opts.target) throw new Error("Usage: human-review <file-folder-or-localhost-url> [--mode docs|video|photo]");
+  const target = canonicalTarget(opts.target);
   if (target.kind === "file" && !fs.existsSync(target.value)) {
     console.error(`File not found: ${target.value}`);
     process.exit(1);
   }
+  const payload = {
+    target: target.value,
+    ...(opts.mode ? { mode: opts.mode } : {}),
+    ...(opts.title ? { title: opts.title } : {}),
+    ...(opts.scenesFile ? { scenes: readJsonFlag(opts.scenesFile, "scenes") } : {}),
+    ...(opts.checksFile ? { checks: readJsonFlag(opts.checksFile, "checks") } : {}),
+    ...(Number.isFinite(opts.fps) && opts.fps > 0 ? { fps: opts.fps } : {}),
+  };
   const server = await ensureServer();
-  const res = await request(server, { method: "POST", path: "/api/session", headers: { "content-type": "application/json" } }, { target: target.value });
+  const res = await request(server, { method: "POST", path: "/api/session", headers: { "content-type": "application/json" } }, payload);
   const body = JSON.parse(res.raw);
   if (res.status !== 200) {
-    console.error(body.error || "Could not open that file.");
+    console.error(body.error || "Could not open that target.");
     process.exit(1);
   }
   const url = `http://127.0.0.1:${server.port}${body.path}`;
-  openBrowser(url);
-  console.log(`Reviewing ${target.kind === "url" ? target.value : path.basename(target.value)}`);
+  if (opts.openBrowser) openBrowser(url);
+  const label = target.kind === "url" ? target.value : path.basename(target.value);
+  console.log(`Reviewing ${label}${body.mode && body.mode !== "docs" ? ` (${body.mode})` : ""}`);
   console.log(url);
   console.log(`\nWaiting for feedback? Run this in the background; it exits when the user hits Send:\n  human-review poll ${shellQuote(target.value)}`);
 }
 
-/**
- * One long-poll attempt. Resolves { kind: "data", raw } when the server
- * answers, or { kind: "timeout" } when the caller's deadline passes first.
- */
-function pollOnce(server, target, ack, timeoutMs) {
-  const query = `target=${encodeURIComponent(target)}${ack ? "&ack=1" : ""}`;
-  return new Promise((resolve, reject) => {
-    let done = false;
-    const settle = (fn, value) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      fn(value);
-    };
-    const req = http.request(
-      {
-        host: "127.0.0.1",
-        port: server.port,
-        method: "GET",
-        path: `/api/poll?${query}`,
-        headers: { "x-human-review-token": server.token || "" },
-      },
-      (res) => {
-        let raw = "";
-        res.setEncoding("utf8");
-        res.on("data", (chunk) => {
-          raw += chunk;
-        });
-        res.on("end", () => settle(resolve, { kind: "data", raw: raw.trim() }));
-        res.on("error", (err) => settle(reject, err));
-        // The server went away mid-wait: the socket closes without an 'end'.
-        // Left unhandled, the promise never settles and Node exits the
-        // process as soon as the loop drains — with the agent still asleep.
-        res.on("close", () => settle(reject, new Error("server connection closed")));
-      }
-    );
-    const timer = timeoutMs
-      ? setTimeout(() => {
-          settle(resolve, { kind: "timeout" });
-          req.destroy();
-        }, timeoutMs)
-      : null;
-    req.on("error", (err) => settle(reject, err));
-    req.end();
-  });
-}
-
-/**
- * The consumer is an agent reading a pipe. process.exit() does not wait for
- * pending stdout writes, so a large payload could arrive truncated — always
- * wait for the write to hand off before returning.
- */
 function writeStdout(text) {
   return new Promise((resolve) => process.stdout.write(text, resolve));
 }
 
-/** An open-ended wait still ends eventually: a forgotten tab must not pin a process for days. */
 const MAX_OPEN_WAIT_MS = 12 * 60 * 60 * 1000;
 
 function printTimeout(waitedSecs, { capped = false } = {}) {
@@ -194,14 +157,6 @@ function printTimeout(waitedSecs, { capped = false } = {}) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/**
- * Without --timeout this is an open-ended wait: the agent parks this process
- * in the background and is woken only when it exits, which should happen
- * when the user hits Send or closes the review — never because the detached
- * server went away underneath it (a newer CLI replaced it, or the machine
- * slept). So a lost connection reconnects, restarting the server if needed,
- * instead of giving up. A poll with a deadline keeps the old bounded retries.
- */
 async function pollCommand(input, { ack = false, timeoutSecs = 0 } = {}) {
   const target = canonicalTarget(input).value;
   let server = await ensureServer();
@@ -213,7 +168,6 @@ async function pollCommand(input, { ack = false, timeoutSecs = 0 } = {}) {
   const started = Date.now();
   const deadline = bounded ? started + timeoutSecs * 1000 : started + MAX_OPEN_WAIT_MS;
   const timedOut = () => printTimeout(bounded ? timeoutSecs : Math.round((Date.now() - started) / 1000), { capped: !bounded });
-  // The ack rides on the first request that actually reaches the server.
   let ackPending = ack;
   let failures = 0;
   for (;;) {
@@ -226,8 +180,6 @@ async function pollCommand(input, { ack = false, timeoutSecs = 0 } = {}) {
       failures += 1;
       if (bounded && failures >= 3) break;
       process.stderr.write(`Lost the connection (${err.message}); reconnecting.\n`);
-      // Long enough for a replacement server to announce itself first, so
-      // this does not race it by spawning a second one.
       await sleep(Math.min(3000 * failures, 10000));
       server = await ensureServer();
       continue;
@@ -243,8 +195,6 @@ async function pollCommand(input, { ack = false, timeoutSecs = 0 } = {}) {
         process.stderr.write("Unexpected response from the human-review server; retrying.\n");
       }
     }
-    // An empty or garbled answer means the server closed the request without
-    // a batch; wait a beat so a misbehaving server cannot spin this loop.
     failures += 1;
     if (bounded && failures >= 3) break;
     await sleep(500);
@@ -253,42 +203,23 @@ async function pollCommand(input, { ack = false, timeoutSecs = 0 } = {}) {
   process.exit(1);
 }
 
-/**
- * Instant answer, no blocking. Asks the running server when there is one;
- * otherwise reads the persisted state directly, so a dead server still
- * reports feedback that is waiting for a fresh poll.
- */
 async function statusCommand(input) {
   const target = canonicalTarget(input).value;
-  const saved = readServerRecord();
-  if (saved?.protocol === SERVER_PROTOCOL && saved.port && (await alive(saved.port))) {
-    const res = await request(saved, { method: "GET", path: `/api/status?target=${encodeURIComponent(target)}` });
-    if (res.status === 200) {
-      process.stdout.write(`${JSON.stringify(JSON.parse(res.raw), null, 2)}\n`);
-      return;
-    }
-  }
-
-  let data = { pages: {}, batches: {} };
-  try {
-    data = JSON.parse(fs.readFileSync(statePath(), "utf8"));
-  } catch {
-    // No state yet: everything below reads as empty.
-  }
-  const key = targetKey(target);
-  const pending = (data.batches || {})[key];
-  const page = (data.pages || {})[key];
-  const payload = {
-    status: pending ? "feedback-waiting" : "idle",
-    feedback_waiting: !!pending,
-    agent_listening: false,
-    server_running: false,
-    unsent: {
-      comments: page ? page.comments.length : 0,
-      edits: page ? page.edits.length : 0,
-    },
-  };
+  const payload = await readStatus(target);
   process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+}
+
+async function ackCommand(input) {
+  const target = canonicalTarget(input).value;
+  const server = await ensureServer();
+  const res = await request(
+    server,
+    { method: "POST", path: "/api/ack", headers: { "content-type": "application/json" } },
+    { target }
+  );
+  const body = JSON.parse(res.raw || "{}");
+  if (res.status !== 200) throw new Error(body.error || "Could not acknowledge batch.");
+  process.stdout.write(`${JSON.stringify(body, null, 2)}\n`);
 }
 
 // ---------------------------------------------------------------------- main
@@ -305,53 +236,42 @@ if (argv[0] === "--version" || argv[0] === "-v") {
   process.exit(0);
 }
 
+if (argv[0] === "mcp") {
+  await runMcpServer();
+  process.exit(0);
+}
+
 process.on("SIGINT", () => {
   process.stderr.write("\nStopped waiting. Your feedback is safe — run the same command again to pick it up.\n");
   process.exit(130);
 });
 
-function parsePollArgs(rest) {
-  const parsed = { file: "", ack: false, timeoutSecs: 0 };
-  let sawTimeout = false;
-  for (let i = 0; i < rest.length; i += 1) {
-    const arg = rest[i];
-    if (arg === "--ack") parsed.ack = true;
-    else if (arg === "--timeout") {
-      sawTimeout = true;
-      parsed.timeoutSecs = Number(rest[(i += 1)]);
-    } else if (arg.startsWith("--timeout=")) {
-      sawTimeout = true;
-      parsed.timeoutSecs = Number(arg.slice("--timeout=".length));
-    } else if (!arg.startsWith("-") && !parsed.file) parsed.file = arg;
-  }
-  // A malformed value must fail loudly — NaN or 0 silently waiting forever is
-  // the exact hang the flag exists to prevent.
-  if (sawTimeout && (!Number.isFinite(parsed.timeoutSecs) || parsed.timeoutSecs <= 0)) {
-    throw new Error("--timeout wants a number of seconds, e.g. --timeout 300");
-  }
-  return parsed;
-}
-
 try {
   if (argv[0] === "poll") {
     const { file, ack, timeoutSecs } = parsePollArgs(argv.slice(1));
-    if (!file) throw new Error("Usage: human-review poll <file-or-localhost-url> [--ack] [--timeout <secs>]");
+    if (!file) throw new Error("Usage: human-review poll <target> [--ack] [--timeout <secs>]");
     await pollCommand(file, { ack, timeoutSecs });
   } else if (argv[0] === "status") {
     const file = argv.find((a, i) => i > 0 && !a.startsWith("-"));
-    if (!file) throw new Error("Usage: human-review status <file-or-localhost-url>");
+    if (!file) throw new Error("Usage: human-review status <target>");
     await statusCommand(file);
+  } else if (argv[0] === "ack") {
+    const file = argv.find((a, i) => i > 0 && !a.startsWith("-"));
+    if (!file) throw new Error("Usage: human-review ack <target>");
+    await ackCommand(file);
   } else if (argv[0] === "setup") {
-    const isGlobal = argv.includes("--global") || argv.includes("-g");
-    installSkills(process.cwd(), { global: isGlobal }).forEach((line) => console.log(line));
+    const opts = parseSetupArgs(argv.slice(1));
+    if (opts.mcp && !opts.global && !opts.only) {
+      console.log(mcpConfigSnippet());
+    } else {
+      installSkills(process.cwd(), { global: opts.global, only: opts.only, mcp: opts.mcp }).forEach((line) => console.log(line));
+    }
   } else {
-    await openCommand(argv[0]);
+    await openCommand(argv);
   }
 } catch (err) {
   console.error(err.message || String(err));
   process.exit(1);
 }
 
-// A finished command must never linger on stray handles (keep-alive sockets
-// from health checks, for one) — on Windows that hangs the calling shell.
 process.exit(0);

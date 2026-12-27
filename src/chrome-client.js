@@ -8,6 +8,7 @@ import { tidy } from "./anchor-text.js";
 import { pageUrl, replacePage } from "./chrome-session.js";
 import { normalizeHref } from "./editing.js";
 import { framePolicy } from "./frame-policy.js";
+import { clampNote, fillBox, initDictation, initTheme, initTopbar, isSwitchingSession, renderSend, renderTargetCrumb, renderTopAgentState, setIcon, toastEdit } from "./topbar.js";
 
 /**
  * True when an "Enter" keydown is really an IME confirming its composition
@@ -146,6 +147,8 @@ async function loadPage(key, { reload = true } = {}) {
   frame.setAttribute("sandbox", state.framePolicy.sandbox);
   state.orphans = new Set();
   state.compose = null;
+  if (state.editing) $("composeText").value = "";
+  state.editing = null;
   state.active = null;
   state.sent = false;
   state.dynamic = false;
@@ -193,16 +196,6 @@ window.addEventListener("popstate", async (event) => {
 
 // -------------------------------------------------------------------- clock
 
-function ago(ts) {
-  const secs = Math.max(0, Math.round((Date.now() - ts) / 1000));
-  if (secs < 45) return "just now";
-  const mins = Math.round(secs / 60);
-  if (mins < 60) return `${mins}m`;
-  const hours = Math.round(mins / 60);
-  if (hours < 24) return `${hours}h`;
-  return `${Math.round(hours / 24)}d`;
-}
-
 const clock = () => new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 
 // -------------------------------------------------------------------- render
@@ -210,164 +203,118 @@ const clock = () => new Date().toLocaleTimeString([], { hour: "numeric", minute:
 function render() {
   const page = state.page;
   if (!page) return;
-  document.title = page.filename || 'human-review';
+  const label = page.filename || "Human Review";
+  document.title = `${label} · Human Review`;
+  renderTargetCrumb({ file: label });
+  renderTopAgentState(state.agent);
 
   const comments = page.comments || [];
   const edits = page.edits || [];
 
-  $("count").textContent = String(comments.length);
-  $("empty").hidden = comments.length > 0 || !!state.compose;
+  $("count").textContent = String(comments.length + edits.length);
+  $("yours").hidden = !comments.length && !edits.length;
 
   // --- compose
-  const composeWrap = $("compose");
-  if (state.compose) {
-    composeWrap.hidden = false;
-    $("composeKind").textContent = state.compose.kind === "element" ? "Element" : "Selection";
-    $("composeQuote").textContent = tidy(state.compose.quote, 260);
-  } else {
-    composeWrap.hidden = true;
-    $("composeText").value = "";
-  }
+  const box = $("composeText");
+  const editing = comments.find((c) => c.id === state.editing);
+  if (!editing) state.editing = null;
+  const about = editing ? (editing.kind === "overall" ? null : editing) : state.compose;
+  $("target").textContent = (editing ? "Editing  " : "") + (about ? tidy(nameOf(about), 140) : "Whole page");
+  $("targetClear").hidden = !state.compose && !editing;
+  $("targetClear").title = editing ? "Stop editing" : "Comment on the whole page instead";
+  $("targetClear").setAttribute("aria-label", $("targetClear").title);
+  box.placeholder = state.compose ? "Add a comment…" : "Add a comment, or select something on the page first";
+  $("composeAdd").disabled = !box.value.trim();
 
   // --- comment cards
   const list = $("cards");
   list.textContent = "";
   for (const comment of comments) {
     const card = document.createElement("div");
-    card.className = `comment${state.active === comment.id ? " active" : ""}`;
+    card.className = `note-item doc-note${state.active === comment.id ? " active" : ""}`;
     card.dataset.id = comment.id;
 
-    const head = document.createElement("div");
-    head.className = "comment-head";
+    const quote = document.createElement("button");
+    quote.type = "button";
+    quote.className = "doc-quote";
+    quote.textContent = comment.kind === "overall" ? "Whole page" : tidy(nameOf(comment), 140);
 
-    const who = document.createElement("span");
-    who.className = "who";
-    who.append("You");
-    const sep = document.createElement("span");
-    sep.className = "sep";
-    sep.textContent = "·";
-    const when = document.createElement("span");
-    when.className = "when";
-    when.textContent = ago(comment.updatedAt || comment.createdAt);
-    who.append(sep, when);
-
-    if (comment.sent) {
-      const badge = document.createElement("span");
-      badge.className = "badge sent";
-      badge.textContent = "sent";
-      who.append(badge);
-    } else if (comment.updatedAt) {
-      const badge = document.createElement("span");
-      badge.className = "badge";
-      badge.textContent = "edited";
-      who.append(badge);
-    }
-
-    if (state.orphans.has(comment.id)) {
-      const badge = document.createElement("span");
-      badge.className = "badge";
-      badge.textContent = "orphaned";
-      who.append(badge);
-    }
-
-    const jump = document.createElement("button");
-    jump.type = "button";
-    jump.className = "jump";
-    jump.textContent = "Jump to";
-    jump.addEventListener("click", (event) => {
-      event.stopPropagation();
-      setActive(comment.id, true);
-    });
-
-    const edit = document.createElement("button");
-    edit.type = "button";
-    edit.className = "jump edit-comment";
-    edit.textContent = "Edit";
-    edit.addEventListener("click", (event) => {
-      event.stopPropagation();
-      editComment(card, body, comment);
-    });
+    const body = document.createElement("p");
+    body.className = "note-text";
+    body.textContent = comment.feedback;
 
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "remove";
     remove.title = "Delete comment";
     remove.setAttribute("aria-label", "Delete comment");
-    remove.textContent = "✕";
+    setIcon(remove, "cross");
     remove.addEventListener("click", async (event) => {
       event.stopPropagation();
+      if (state.editing === comment.id) cancelCompose();
       toFrame({ type: "eh:remove", id: comment.id });
       state.page = (await api(`/api/page/${state.key}/comment/${comment.id}`, { method: "DELETE" })).page;
       render();
     });
 
-    const quote = document.createElement("p");
-    quote.className = "quote";
-    quote.textContent = tidy(comment.quote, 140);
+    const lost = state.orphans.has(comment.id);
+    const tag = document.createElement("span");
+    tag.className = "sent-tag";
+    tag.textContent = lost ? "Text is gone" : comment.sent ? "Sent" : "";
+    if (lost) tag.title = "The text this comment was on is no longer on the page";
 
-    const body = document.createElement("p");
-    body.className = "body";
-    body.textContent = comment.feedback;
-    body.title = "Click to edit";
-    body.addEventListener("click", (event) => {
-      event.stopPropagation();
-      editComment(card, body, comment);
-    });
-
-    head.append(who, jump, edit, remove);
-    card.append(head, quote, body);
-    card.addEventListener("click", () => setActive(comment.id, false));
+    card.append(quote, tag, remove, body, clampNote(body));
+    card.title = "Click to edit";
+    card.addEventListener("click", () => editComment(comment.id));
     list.append(card);
   }
 
-  // --- your edits
-  const box = $("editsBox");
-  box.hidden = edits.length === 0;
-  if (edits.length) {
-    $("editCount").textContent = String(edits.length);
-    const rows = $("editList");
-    rows.textContent = "";
-    const LIMIT = 5;
-    const shown = state.editsExpanded ? edits : edits.slice(0, LIMIT);
-    for (const edit of shown) {
-      const row = document.createElement("div");
-      row.className = `edit-row${edit.kind === "deleted" ? " deleted" : ""}${edit.sent ? " sent" : ""}`;
-      const pip = document.createElement("span");
-      pip.className = "pip";
-      const label = document.createElement("span");
-      label.className = "label";
-      label.textContent = edit.label;
-      const kind = document.createElement("span");
-      kind.className = "kind";
-      kind.textContent = edit.sent ? `${edit.kind} · sent` : edit.kind;
-      row.append(pip, label, kind);
-      if (!edit.sent && (edit.kind === "deleted" || edit.kind === "moved")) {
-        const undo = document.createElement("button");
-        undo.type = "button";
-        undo.className = "row-undo";
-        undo.textContent = "Undo";
-        undo.title = edit.kind === "moved" ? "Put this block back where it was" : "Restore this block";
-        undo.addEventListener("click", (event) => {
-          event.stopPropagation();
-          undoBlock(edit.label, edit.kind);
-        });
-        row.append(undo);
-      }
-      rows.append(row);
+  // --- your edits, in the same list as the comments
+  const rows = $("editList");
+  rows.textContent = "";
+  $("revert").hidden = !edits.length;
+  const LIMIT = 5;
+  for (const edit of state.editsExpanded ? edits : edits.slice(0, LIMIT)) {
+    const row = document.createElement("div");
+    row.className = `note-item doc-note edit-note${edit.kind === "deleted" ? " deleted" : ""}`;
+    const label = document.createElement("span");
+    label.className = "doc-quote";
+    label.textContent = edit.label.replace(BLOCK_SUFFIX, "");
+    label.title = edit.label;
+    const kind = document.createElement("span");
+    kind.className = "sent-tag";
+    kind.textContent = `${edit.kind[0].toUpperCase()}${edit.kind.slice(1)}${edit.sent ? ", sent" : ""}`;
+    row.append(label, kind);
+    if (!edit.sent && (edit.kind === "deleted" || edit.kind === "moved")) {
+      const undo = document.createElement("button");
+      undo.type = "button";
+      undo.className = "row-undo";
+      undo.textContent = "Undo";
+      undo.title = edit.kind === "moved" ? "Put this block back where it was" : "Restore this block";
+      undo.addEventListener("click", () => undoBlock(edit.label, edit.kind));
+      row.append(undo);
     }
-    if (edits.length > LIMIT) {
-      const more = document.createElement("button");
-      more.type = "button";
-      more.className = "edit-more";
-      more.textContent = state.editsExpanded ? "Show fewer" : `${edits.length - LIMIT} more…`;
-      more.addEventListener("click", () => {
-        state.editsExpanded = !state.editsExpanded;
-        render();
-      });
-      rows.append(more);
+    const text = tidy((edit.kind === "deleted" ? edit.before : edit.after) || "", 600);
+    if (text) {
+      const body = document.createElement("p");
+      body.className = "note-text";
+      body.textContent = text;
+      row.append(body, clampNote(body));
     }
-    renderSave();
+    rows.append(row);
   }
+  if (edits.length > LIMIT) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "edit-more";
+    more.textContent = state.editsExpanded ? "Show fewer" : `${edits.length - LIMIT} more…`;
+    more.addEventListener("click", () => {
+      state.editsExpanded = !state.editsExpanded;
+      render();
+    });
+    rows.append(more);
+  }
+  renderSave();
 
   // --- pages you left feedback on but are not looking at
   const others = state.others || [];
@@ -409,7 +356,8 @@ function render() {
   const total = unsent.comments + unsent.edits + otherTotal;
   // An overall note is sendable on its own — the server already accepts
   // note-only batches; the button must not stay dead while one is typed.
-  const hasNote = $("note").value.trim().length > 0;
+  const typed = $("composeText").value.trim();
+  const hasNote = !!typed && (!editing || (editing.sent && typed !== editing.feedback));
   const send = $("send");
   const delivered = state.agent === "working";
   const queued = state.agent === "queued";
@@ -419,32 +367,9 @@ function render() {
   const nothingNew = total === 0 && !hasNote;
   const busy = stranded || state.sent || (queued && nothingNew);
   send.disabled = nothingNew || busy;
-  send.textContent = stranded
-    ? "Sent — agent is not listening"
-    : state.sent || (nothingNew && (delivered || queued))
-      ? queued
-        ? "Sent — queued for the agent"
-        : delivered
-          ? "Feedback delivered"
-          : "Sent — waiting for agent"
-      : total
-        ? `Send ${total} to agent`
-        : hasNote
-          ? "Send note to agent"
-          : "Nothing to send yet";
-  if (!send.disabled) {
-    const key = document.createElement("span");
-    key.className = "key";
-    key.textContent = "⌘⏎";
-    send.append(" ", key);
-  }
-
-  // After sending, say what happens next. If nothing is polling, the loop would
-  // otherwise dead-end silently, so hand over the exact command to run.
-  $("agentLine").hidden = !(delivered || queued);
-  $("agentText").textContent = queued
-    ? "Agent is still on your last batch — this one ships with its next poll"
-    : "Feedback delivered — page reloads when fixes land";
+  const settled = state.sent || (nothingNew && (delivered || queued));
+  // The agent pill beside the button says what happens to it from here.
+  renderSend(stranded || settled ? "Sent" : "Send feedback", busy || settled ? 0 : total);
 
   // --- feedback left over from an earlier review of this page
   const leftover = state.leftover;
@@ -459,30 +384,19 @@ function render() {
     $("leftoverText").textContent = `${parts.join(" and ")} from your last review never went to the agent.${savedNote}`;
   }
 
-  // Server-authoritative, so it survives a browser refresh.
+  // If nothing is polling, the loop would otherwise dead-end silently, so hand
+  // over the exact command to run. Server-authoritative, so it survives a browser refresh.
   $("handoff").hidden = !stranded;
   if (stranded) $("handoffCmd").textContent = handoffPrompt(state.pollCommand || page.pollCommand);
 }
 
 function renderSave() {
   const line = $("saveLine");
-  if (state.page && state.page.kind === "url") {
-    line.className = "save-line dynamic";
-    $("saveText").textContent = "Localhost page — your direct edits go to the agent for source updates";
-    return;
-  }
-  if (state.page && state.page.markdown) {
-    line.className = "save-line dynamic";
-    $("saveText").textContent = "Markdown source — edits go to the agent as feedback";
-    return;
-  }
-  if (state.dynamic) {
-    // The page's own scripts render it, so writing the live DOM back would
-    // corrupt the file. Edits still reach the agent as feedback.
-    line.className = "save-line dynamic";
-    $("saveText").textContent = "Live page — edits go to the agent, the file is left alone";
-    return;
-  }
+  // Only a plain HTML file is saved as you type. Everywhere else the agent
+  // applies the edits after Send, so there is no save to report.
+  const page = state.page;
+  line.hidden = !page?.edits?.length || page.kind === "url" || page.markdown || state.dynamic;
+  if (line.hidden) return;
   line.className = `save-line ${state.save === "saving" ? "saving" : state.save === "failed" ? "failed" : ""}`;
   const name = state.page ? state.page.filename : "";
   if (state.save === "saving") $("saveText").textContent = `Saving to ${name}…`;
@@ -490,59 +404,43 @@ function renderSave() {
   else $("saveText").textContent = state.savedAt ? `Saved to ${name} · ${state.savedAt}` : `Saved to ${name}`;
 }
 
-/** Swap a comment's text for a textarea until the new wording is committed. */
-function editComment(card, body, comment) {
-  if (card.querySelector("textarea")) return;
-  const input = document.createElement("textarea");
-  input.className = "body-edit";
-  input.rows = 3;
-  input.value = comment.feedback;
-  let done = false;
-  const finish = () => {
-    done = true;
-    render();
-  };
-  const commit = async () => {
-    if (done) return;
-    done = true;
-    const feedback = input.value.trim();
-    if (!feedback || feedback === comment.feedback) return render();
+/** Clicking a comment brings it back to the box to reword. */
+async function editComment(id) {
+  if (state.editing === id) return $("composeText").focus();
+  if ($("composeText").value.trim()) await commitCompose();
+  if ($("composeText").value.trim()) return; // it did not save
+  const comment = state.page.comments.find((c) => c.id === id);
+  if (!comment) return;
+  if (state.compose) toFrame({ type: "eh:cancel" });
+  state.compose = null;
+  state.editing = id;
+  $("composeText").value = comment.feedback;
+  setActive(id, true);
+  fillBox($("composeText"), comment.feedback);
+}
+
+async function saveEdit() {
+  const comment = state.page.comments.find((c) => c.id === state.editing);
+  const feedback = $("composeText").value.trim();
+  if (comment && feedback !== comment.feedback) {
     try {
-      const result = await api(`/api/page/${state.key}/comment/${comment.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({ feedback }),
-      });
+      const result = await api(`/api/page/${state.key}/comment/${comment.id}`, { method: "PATCH", body: JSON.stringify({ feedback }) });
       state.page = result.page;
-      if (result.delivery === "updated-pending") toast("Updated the feedback waiting for your agent");
-      else if (result.delivery === "resend") {
-        state.sent = false;
-        toast("The agent already has the old wording — this version ships with your next Send");
+      toastEdit(result.delivery);
+      if (result.delivery !== "updated-pending") state.sent = false;
+      if (result.delivery === "resend") {
         // The retired id no longer marks anything; the new one takes over.
         toFrame({ type: "eh:remove", id: comment.id });
-        toFrame({ type: "eh:anchors", comments: state.page.comments });
-      } else state.sent = false;
+        toFrame({ type: "eh:anchors", comments: anchored() });
+      }
     } catch (err) {
-      toast(err.message);
+      return toast(err.message);
     }
-    render();
-  };
-  input.addEventListener("keydown", (event) => {
-    event.stopPropagation();
-    if (event.key === "Enter" && !event.shiftKey) {
-      if (isImeCommitEnter(event)) return;
-      event.preventDefault();
-      commit();
-    }
-    if (event.key === "Escape") {
-      event.preventDefault();
-      finish();
-    }
-  });
-  input.addEventListener("blur", commit);
-  input.addEventListener("click", (event) => event.stopPropagation());
-  body.replaceWith(input);
-  input.focus();
-  input.setSelectionRange(input.value.length, input.value.length);
+  }
+  $("composeText").value = "";
+  state.editing = null;
+  state.active = null;
+  render();
 }
 
 function toast(message, { action = "", onAction = null, ms = 3200 } = {}) {
@@ -600,29 +498,44 @@ function setActive(id, scroll) {
  * to comment on it instead.
  */
 async function openCompose(detail) {
-  if (state.compose && $("composeText").value.trim()) await commitCompose();
+  if ($("composeText").value.trim()) await commitCompose();
+  if (state.editing && $("composeText").value.trim()) return; // it did not save
+  state.editing = null;
   state.compose = detail;
   render();
   toFrame({ type: "eh:composeOpen" });
   $("composeText").value = "";
 }
 
+/** A comment on a whole block is named by the block's first words. */
+const nameOf = (item) => item.anchor?.text || item.quote;
+/** "Before we left · p 3" is exact for the agent. People only need the heading. */
+const BLOCK_SUFFIX = / · (new )?(p|li|ul|ol|dl|dt|dd|div|section|article|figure|figcaption|blockquote|pre|table|t[rdh]|img|svg|video|h[1-6])( \d+)?$/;
+
+/** Comments tied to a spot on the page, which is all the page can mark. */
+const anchored = () => (state.page?.comments || []).filter((c) => c.kind !== "overall");
+
 function cancelCompose() {
-  if (!state.compose) return;
+  $("composeText").value = "";
+  if (state.compose) toFrame({ type: "eh:cancel" });
   state.compose = null;
-  toFrame({ type: "eh:cancel" });
+  if (state.editing) state.active = null;
+  state.editing = null;
   render();
 }
 
 async function commitCompose() {
+  dictation.stop();
   const compose = state.compose;
   const feedback = $("composeText").value.trim();
-  if (!compose || !feedback) return;
+  if (!feedback) return;
+  if (state.editing) return saveEdit();
   const result = await api(`/api/page/${state.key}/comment`, {
     method: "POST",
-    body: JSON.stringify({ kind: compose.kind, quote: compose.quote, anchor: compose.anchor, feedback }),
+    body: JSON.stringify(compose ? { kind: compose.kind, quote: compose.quote, anchor: compose.anchor, feedback } : { kind: "overall", feedback }),
   });
-  toFrame({ type: "eh:commit", id: result.comment.id });
+  if (compose) toFrame({ type: "eh:commit", id: result.comment.id });
+  $("composeText").value = "";
   state.compose = null;
   state.page = result.page;
   state.active = result.comment.id;
@@ -688,7 +601,7 @@ window.addEventListener("message", async (event) => {
 
   switch (msg.type) {
     case "eh:ready": {
-      toFrame({ type: "eh:anchors", comments: state.page ? state.page.comments : [] });
+      toFrame({ type: "eh:anchors", comments: anchored() });
       if (state.reloading) {
         toFrame({ type: "eh:restoreScroll", x: state.scroll.x, y: state.scroll.y });
         state.reloading = false;
@@ -828,17 +741,17 @@ window.addEventListener("message", async (event) => {
 // ---------------------------------------------------------------- rail wiring
 
 $("composeAdd").addEventListener("click", commitCompose);
-$("composeCancel").addEventListener("click", cancelCompose);
-
-// Clicking anywhere on the card is the "I meant to comment" gesture.
-$("compose").addEventListener("mousedown", (event) => {
-  // The textarea handles its own clicks — swallowing them would pin the caret
-  // to the end and make repositioning it impossible.
-  if (event.target.closest("button, textarea")) return;
-  event.preventDefault();
+$("targetClear").addEventListener("click", () => {
+  if (state.editing) return cancelCompose();
+  toFrame({ type: "eh:cancel" });
+  state.compose = null;
+  render();
   $("composeText").focus();
 });
 
+$("composeText").addEventListener("input", () => {
+  render(); // an unsaved comment can be sent too
+});
 $("composeText").addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey) {
     if (isImeCommitEnter(event)) return;
@@ -852,12 +765,12 @@ $("composeText").addEventListener("keydown", (event) => {
 });
 
 $("send").addEventListener("click", async () => {
+  if ($("composeText").value.trim()) await commitCompose();
   try {
     await api(`/api/page/${state.key}/send`, {
       method: "POST",
-      body: JSON.stringify({ sessionId: state.sessionId, note: $("note").value.trim() }),
+      body: JSON.stringify({ sessionId: state.sessionId, note: "" }),
     });
-    $("note").value = "";
     state.sent = true;
     render();
   } catch (err) {
@@ -921,6 +834,7 @@ function showEnded(message) {
 // reload). keepalive lets the request outlive the page; sendBeacon cannot
 // carry the token header.
 window.addEventListener("pagehide", () => {
+  if (isSwitchingSession()) return;
   finished = true;
   if (events) events.close();
   try {
@@ -932,7 +846,7 @@ window.addEventListener("pagehide", () => {
   } catch {}
 });
 
-$("endReview").addEventListener("click", async () => {
+async function endReview() {
   const page = state.page;
   const otherTotal = (state.others || []).reduce((sum, o) => sum + o.count, 0);
   const unsent = page ? (page.comments || []).length + (page.edits || []).length + otherTotal : 0;
@@ -948,7 +862,7 @@ $("endReview").addEventListener("click", async () => {
   } catch (err) {
     toast(err.message);
   }
-});
+}
 
 $("handoffCopy").addEventListener("click", async (event) => {
   const button = event.currentTarget;
@@ -963,39 +877,21 @@ $("handoffCopy").addEventListener("click", async (event) => {
   }
 });
 
-$("note").addEventListener("input", (event) => {
-  const el = event.target;
-  el.style.height = "auto";
-  el.style.height = `${Math.min(el.scrollHeight + 2, window.innerHeight * 0.4)}px`;
-  render(); // keep the send button in step with note-only feedback
-});
+const dictation = initDictation({ button: $("dictate"), field: $("composeText"), status: $("dictateStatus") });
 
-$("handle").addEventListener("click", () => {
-  const collapsed = document.body.classList.toggle("collapsed");
-  const handle = $("handle");
-  handle.textContent = collapsed ? "‹" : "›";
-  handle.title = collapsed ? "Show comments panel" : "Hide comments panel";
-  handle.setAttribute("aria-label", handle.title);
-  try {
-    localStorage.setItem("human-review:collapsed", collapsed ? "1" : "0");
-  } catch {}
+const topbar = initTopbar({
+  sessionId: state.sessionId,
+  token: state.token,
+  mode: "docs",
+  onEnd: endReview,
+  shortcuts: [
+    ["Add comment", "↵"],
+    ["Dismiss comment", "Esc"],
+    ["Undo a delete or move", "⌘", "Z"],
+    ["Send", "⌘", "↵"],
+  ],
 });
-
-$("theme").addEventListener("click", () => {
-  const dark = document.documentElement.dataset.theme !== "dark";
-  applyTheme(dark);
-  try {
-    localStorage.setItem("human-review:theme", dark ? "dark" : "light");
-  } catch {}
-});
-
-function applyTheme(dark) {
-  document.documentElement.dataset.theme = dark ? "dark" : "light";
-  const button = $("theme");
-  button.textContent = dark ? "☀" : "☾";
-  button.title = dark ? "Switch chrome to light" : "Switch chrome to dark";
-  button.setAttribute("aria-label", button.title);
-}
+initTheme("light");
 
 document.addEventListener("keydown", (event) => {
   const meta = event.metaKey || event.ctrlKey;
@@ -1054,6 +950,9 @@ function connect() {
     state.agent = JSON.parse(event.data).state;
     render();
   });
+  source.addEventListener("sessions", () => {
+    topbar.refreshSessions();
+  });
   source.addEventListener("refresh", async () => {
     replacePage(state, await api(pageUrl(state.key, state.sessionId)));
     state.sent = false;
@@ -1075,11 +974,6 @@ function connect() {
 // -------------------------------------------------------------------- start
 
 (async function start() {
-  try {
-    applyTheme(localStorage.getItem("human-review:theme") === "dark");
-    if (localStorage.getItem("human-review:collapsed") === "1") $("handle").click();
-  } catch {}
-
   const bootstrap = await api(`/api/session/${state.sessionId}/page`).catch(() => null);
   if (!bootstrap) {
     showEnded("This review session has ended. Run human-review on the page again to reopen it.");

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { installSkills, invocation, isTransientBin, mergeAgentsBlock } from "../src/setup.js";
+import { installSkills, invocation, isTransientBin, mcpConfigSnippet, mergeAgentsBlock, resolveSkillSelection } from "../src/setup.js";
 
 test("global setup installs the skill for Claude Code, Codex, and shared agents", () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "human-review-setup-"));
@@ -112,6 +112,28 @@ test("a project setup migrates a legacy AGENTS.md block on disk", () => {
     assert.ok(second.some((line) => line.startsWith("AGENTS.md already current")), second.join("\n"));
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("modular setup installs only requested review-* skills or all skills cleanly", () => {
+  assert.deepEqual(resolveSkillSelection(null), ["human-review"]);
+  assert.deepEqual(resolveSkillSelection("video"), ["review-video"]);
+  assert.deepEqual(resolveSkillSelection("docs,photo"), ["review-docs", "review-photo"]);
+  assert.deepEqual(resolveSkillSelection("all"), ["human-review", "review-docs", "review-video", "review-photo"]);
+  assert.throws(() => resolveSkillSelection("unknown"), /Unknown skill/);
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "human-review-modular-"));
+  try {
+    installSkills(home, { global: true, home, only: "video,photo" });
+    assert.equal(fs.existsSync(path.join(home, ".agents", "skills", "review-video", "SKILL.md")), true);
+    assert.equal(fs.existsSync(path.join(home, ".agents", "skills", "review-photo", "SKILL.md")), true);
+    assert.equal(fs.existsSync(path.join(home, ".agents", "skills", "review-docs", "SKILL.md")), false);
+    assert.equal(fs.existsSync(path.join(home, ".agents", "skills", "human-review", "SKILL.md")), false);
+
+    const mcp = JSON.parse(mcpConfigSnippet("npx -y human-review"));
+    assert.deepEqual(mcp.mcpServers["human-review"], { command: "npx", args: ["-y", "human-review", "mcp"] });
+  } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
 });

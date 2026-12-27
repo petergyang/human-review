@@ -255,6 +255,71 @@ export class Store {
     return page;
   }
 
+  /** Register a media target (video file, image file, or folder of images). */
+  openMedia(file, mode, meta = {}) {
+    const key = pageKey(file);
+    const existing = this.data.pages[key];
+    const page = existing || {
+      key,
+      kind: mode,
+      mode,
+      file: realFile(file),
+      pristine: "",
+      meta: {},
+      triage: {},
+      comments: [],
+      edits: [],
+      updatedAt: 0,
+    };
+    page.kind = mode;
+    page.mode = mode;
+    page.file = realFile(file);
+    delete page.url;
+    if (!page.triage || typeof page.triage !== "object") page.triage = {};
+    const prevMeta = page.meta && typeof page.meta === "object" ? page.meta : {};
+    page.meta = { ...prevMeta, ...meta };
+    page.updatedAt = Date.now();
+    this.data.pages[key] = page;
+    this.save();
+    return page;
+  }
+
+  /** Set or clear a photo triage decision ("keep" | "reject" | ""). */
+  setTriage(key, filename, decision) {
+    return this.update(key, (page) => {
+      if (!page.triage || typeof page.triage !== "object") page.triage = {};
+      if (decision === "keep" || decision === "reject") {
+        page.triage[filename] = decision;
+      } else {
+        delete page.triage[filename];
+      }
+      page.triageUpdatedAt = Date.now();
+    });
+  }
+
+  /** The reviewer accepted a suggestion ("ok"), or took that back (""). */
+  setCheck(key, id, decision) {
+    return this.update(key, (page) => {
+      const marks = { ...page.checkMarks };
+      if (!decision && !marks[id]) return;
+      if (decision) marks[id] = decision;
+      else delete marks[id];
+      page.checkMarks = marks;
+      page.checksUpdatedAt = Date.now();
+    });
+  }
+
+  /** Where the reviewer dragged a suggested crop, or null for the original. */
+  setCrop(key, id, crop) {
+    return this.update(key, (page) => {
+      page.checkCrops = { ...page.checkCrops };
+      if (crop) page.checkCrops[id] = crop;
+      else delete page.checkCrops[id];
+      // On its own a drag is a draft. It is news once the suggestion is answered.
+      if (page.checkMarks?.[id] || page.comments.some((c) => c.check === id)) page.checksUpdatedAt = Date.now();
+    });
+  }
+
   /** Register a rendered localhost route. Browser edits are never written to it. */
   openUrl(url) {
     const target = canonicalTarget(url);
@@ -352,6 +417,13 @@ export class Store {
     return this.update(key, (page) => {
       page.comments = [];
       page.edits = [];
+      if (page.triage) page.triage = {};
+      delete page.triageUpdatedAt;
+      delete page.triageAckedAt;
+      delete page.checkMarks;
+      delete page.checkCrops;
+      delete page.checksUpdatedAt;
+      delete page.checksAckedAt;
     });
   }
 
@@ -417,13 +489,26 @@ export class Store {
    * Send have unknown ids; edits made (or retyped) after Send have a newer
    * timestamp than the batch. Both must survive for the next batch.
    */
-  clearSent(key, ids, sentAt) {
+  clearSent(key, ids, sentAt, checks = []) {
     return this.update(key, (page) => {
       const drop = new Set(ids);
       page.comments = page.comments.filter((c) => !drop.has(c.id));
       // >= not >: an edit stamped the same millisecond as the send may not
       // have shipped — resending it is harmless, dropping it loses work.
       page.edits = typeof sentAt === "number" ? page.edits.filter((e) => (e.updatedAt || e.at || 0) >= sentAt) : [];
+      if (typeof sentAt === "number" && page.triageUpdatedAt && page.triageUpdatedAt < sentAt) {
+        page.triageAckedAt = sentAt;
+      }
+      if (typeof sentAt === "number" && page.checksUpdatedAt && page.checksUpdatedAt < sentAt) {
+        page.checksAckedAt = sentAt;
+      }
+      if (checks.length && page.meta?.checks) {
+        page.meta.checks = page.meta.checks.filter((c) => !checks.includes(c.id));
+        for (const id of checks) {
+          delete page.checkMarks?.[id];
+          delete page.checkCrops?.[id];
+        }
+      }
     });
   }
 

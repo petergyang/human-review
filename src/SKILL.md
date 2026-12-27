@@ -1,12 +1,18 @@
 ---
 name: human-review
-description: Open an HTML file, Markdown file, or localhost page in the browser so the user can edit text directly and leave comments on specific parts, then send all edits and comments back to you. Use only when the user asks to review, edit, or comment on a file or page in the browser, or asks for a human review.
+description: Open an HTML/Markdown file, localhost page, video (.mp4/.mov/.webm), or image in the browser so the user can edit and leave anchored feedback, then send the whole batch back to you. Use when the user asks to review, edit, or comment on a file, page, video, or image in the browser.
 ---
 
 # human-review
 
-The user reviews your HTML, Markdown, or localhost page in a real browser: they fix small things
-by typing, select anything to comment on it, and send you the whole batch at once.
+The user reviews your HTML, Markdown, localhost page, video, or image in a real browser,
+then sends you the whole batch at once. Stage detection is automatic:
+- **Docs stage:** `.html`, `.md`, or `http://localhost:...` (inline edits, block moves/deletes, anchored comments)
+- **Video stage:** `.mp4`, `.mov`, `.webm`, `.m4v` (frame-accurate scrub bar, scene bands, spots to check, timestamped notes)
+- **Photo stage:** `.png`, `.jpg`, `.webp`, `.gif`, `.avif` or a folder of images (comments pinned to a spot, and picks between options)
+
+If the `human-review` MCP server is connected, you can use `open_review`, `get_review_feedback`,
+`ack_review_feedback`, and `list_review_sessions` directly instead of shell polling.
 
 Markdown files open rendered. Their quotes and edits reference the rendered text,
 and the file itself is never touched — apply every change to the Markdown source,

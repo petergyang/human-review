@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Human Review · Video</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='2' y='2' width='7' height='20' rx='2' fill='%238f86f5'/%3E%3Crect x='15' y='2' width='7' height='20' rx='2' fill='%23aaa3ff'/%3E%3Cpath d='M2 12 22 5v7L2 19Z' fill='%23bcb6ff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/chrome.css">
+  <link rel="stylesheet" href="/stages.css">
+</head>
+<body data-session="__SESSION_ID__" data-token="__TOKEN__">
+  <header class="topbar" id="topbar">
+    <div class="topbar-left">
+      <i class="brand-mark" data-icon="logo"></i>
+      <span class="brand-name">Human Review</span>
+      <span class="brand-sep" aria-hidden="true">/</span>
+      <button type="button" class="stage-switcher" id="stageSwitcher" aria-haspopup="true" aria-expanded="false">
+        <span class="stage-name">Video</span><span class="stage-more" id="stageMore" hidden></span><i data-icon="chevron"></i>
+      </button>
+      <div class="session-menu" id="sessionMenu" hidden></div>
+    </div>
+    <div class="topbar-center" id="targetCrumb"></div>
+    <div class="topbar-right">
+      <div class="agent-pill" id="topAgentPill" hidden><span class="agent-dot" id="topAgentDot"></span><span id="topAgentText"></span></div>
+      <button type="button" class="icon-btn" id="theme"></button>
+      <button type="button" class="icon-btn" id="handle" data-icon="panel"></button>
+      <button type="button" class="top-send" id="send">Approve</button>
+    </div>
+  </header>
+
+  <div class="app">
+    <main class="stage media-stage">
+      <div class="viewer" id="playerWrap">
+        <div class="surface" id="playerSurface">
+          <video id="video" playsinline preload="auto"></video>
+          <canvas id="canvas" aria-label="Video frame"></canvas>
+        </div>
+        <p id="mediaStatus" class="viewer-empty" hidden></p>
+      </div>
+
+      <div class="transport">
+        <button type="button" id="play" class="icon-btn" data-icon="play" title="Play or pause (Space)" aria-label="Play or pause"></button>
+        <span id="tc" class="tc"><span id="tcNow">00:00</span><span class="tc-frac" id="tcFrac">.00</span> / <span id="tcEnd">00:00</span></span>
+        <button type="button" id="prevFrame" class="icon-btn" data-icon="back" title="Previous frame (←)" aria-label="Previous frame"></button>
+        <button type="button" id="nextFrame" class="icon-btn" data-icon="forward" title="Next frame (→)" aria-label="Next frame"></button>
+        <select id="speed" class="speed push" aria-label="Playback speed">
+          <option value="0.25">0.25×</option>
+          <option value="0.5">0.5×</option>
+          <option value="0.75">0.75×</option>
+          <option value="1" selected>1×</option>
+          <option value="1.25">1.25×</option>
+          <option value="1.5">1.5×</option>
+          <option value="1.75">1.75×</option>
+          <option value="2">2×</option>
+        </select>
+        <button type="button" id="mute" class="icon-btn" data-icon="sound" title="Mute (M)" aria-label="Mute"></button>
+        <button type="button" id="full" class="icon-btn" data-icon="full" title="Full screen (F)" aria-label="Full screen"></button>
+      </div>
+
+      <div class="timeline" id="timeline">
+        <div class="tl-scenes" id="sceneRow" hidden></div>
+        <div class="tl-track" id="scrub" role="slider" tabindex="0" aria-label="Timeline" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0">
+          <div class="tl-ticks" id="ticks"></div>
+          <canvas class="tl-film" id="film"></canvas>
+          <div class="tl-marks" id="marks"></div>
+          <div class="tl-head" id="scrubHead"></div>
+        </div>
+      </div>
+    </main>
+
+    <aside class="rail" id="rail" aria-label="Review">
+      <div class="rail-scroll">
+        <div id="leftover" class="leftover" hidden>
+          <p id="leftoverText"></p>
+          <div class="leftover-actions">
+            <button type="button" id="leftoverKeep" class="btn-ghost">Keep</button>
+            <button type="button" id="leftoverDiscard" class="btn-ghost danger-hover">Discard</button>
+          </div>
+        </div>
+
+        <section id="suggested" hidden>
+          <div class="rail-head">
+            <h2 class="rail-title">Review <span class="num" id="checksCount"></span></h2>
+            <button type="button" id="prevCheck" class="icon-btn up push" data-icon="chevron" title="Previous (↑)" aria-label="Previous suggestion"></button>
+            <button type="button" id="nextCheck" class="icon-btn" data-icon="chevron" title="Next (↓)" aria-label="Next suggestion"></button>
+          </div>
+          <div id="checkList"></div>
+        </section>
+        <section id="yours" hidden>
+          <h2 class="rail-title">Review <span class="num" id="count">0</span></h2>
+          <div id="cards"></div>
+        </section>
+      </div>
+
+      <div class="rail-foot">
+        <div class="box">
+          <div class="box-target" id="targetRow">
+            <span class="box-chip" id="target"></span>
+            <button type="button" id="targetClear" class="remove" data-icon="cross"></button>
+          </div>
+          <textarea id="composeText" rows="1" placeholder="Add a comment…" aria-label="Comment"></textarea>
+          <div class="box-actions">
+            <button type="button" id="dictate" class="icon-btn" hidden></button>
+            <button type="button" id="composeAdd" class="icon-btn accent" data-icon="send" title="Add comment (Enter)" aria-label="Add comment" disabled></button>
+          </div>
+        </div>
+        <p class="dictate-status" id="dictateStatus" role="status" hidden></p>
+        <div class="handoff" id="handoff" hidden>
+          <p class="handoff-title">Sent, but no agent is listening</p>
+          <p class="handoff-body">Run this in your agent, or have it call get_review_feedback:</p>
+          <div class="handoff-cmd"><code id="handoffCmd"></code></div>
+          <button type="button" id="handoffCopy" class="btn-ghost">Copy command</button>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <script type="module" src="/video-stage.js"></script>
+</body>
+</html>
