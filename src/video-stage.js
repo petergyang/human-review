@@ -123,6 +123,8 @@ function renderTime() {
   const now = sceneAt(t)?.id || "";
   if (now !== sceneShown) {
     sceneShown = now;
+    const i = scenes().findIndex((s) => s.id === now);
+    if (i >= 0) $("chapterName").textContent = chapterName(i);
     document.querySelectorAll("[data-scene]").forEach((el) => el.classList.toggle("now", el.dataset.scene === now));
   }
 }
@@ -287,22 +289,7 @@ function renderTimeline() {
   if (!dur || !page) return;
   const pct = (t) => `${Math.min(100, (t / dur) * 100)}%`;
 
-  // Scene names, each over its own stretch of film
-  const row = $("sceneRow");
-  row.hidden = !scenes().length;
-  row.replaceChildren(
-    ...scenes().map((s, i) => {
-      const el = document.createElement("button");
-      el.type = "button";
-      el.dataset.scene = s.id;
-      el.style.left = pct(s.start);
-      el.style.width = pct(Math.max(0, Math.min(s.end, dur) - s.start));
-      el.title = `${clock(s.start)}  ${s.label || s.id}`;
-      el.append(sceneNumber(i), s.label || s.id);
-      el.onclick = () => seek(s.start);
-      return el;
-    })
-  );
+  renderChapters();
 
   // Evenly spaced times, as many as fit
   const room = Math.max(2, Math.floor(scrub.clientWidth / 84));
@@ -347,12 +334,77 @@ function renderTimeline() {
   renderTime();
 }
 
-function sceneNumber(i) {
-  const el = document.createElement("span");
-  el.className = "scene-no";
-  el.textContent = String(i + 1).padStart(2, "0");
-  return el;
+// --- chapters: one name by the clock, all of them in a list, any on hover
+
+const chapterBtn = $("chapter");
+const chapterList = $("chapterList");
+const chapterName = (i) => scenes()[i].label || `Chapter ${i + 1}`;
+
+function renderChapters() {
+  chapterBtn.hidden = !scenes().length;
+  if (chapterBtn.hidden) return showChapters(false);
+  if (!$("chapterName").textContent) $("chapterName").textContent = chapterName(0);
+  const focused = chapterList.contains(document.activeElement) && document.activeElement.dataset.scene;
+  chapterList.replaceChildren(
+    ...scenes().map((s, i) => {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.dataset.scene = s.id;
+      const at = document.createElement("span");
+      at.className = "check-time";
+      at.textContent = clock(s.start);
+      const name = document.createElement("span");
+      name.textContent = chapterName(i);
+      row.append(at, name);
+      row.onclick = () => {
+        seek(s.start);
+        showChapters(false);
+        focusBox();
+      };
+      if (s.id === focused) setTimeout(() => row.focus());
+      return row;
+    })
+  );
 }
+
+function showChapters(open) {
+  chapterList.hidden = !open;
+  chapterBtn.setAttribute("aria-expanded", String(open));
+  if (!open) return;
+  chapterList.style.left = `${chapterBtn.offsetLeft}px`;
+  chapterList.style.maxHeight = `${Math.max(160, viewer.clientHeight - 12)}px`;
+  (chapterList.querySelector(".now") || chapterList.firstElementChild).focus();
+}
+
+chapterBtn.onclick = () => showChapters(chapterList.hidden);
+document.addEventListener("pointerdown", (e) => {
+  if (!e.target.closest("#chapter, #chapterList")) showChapters(false);
+});
+chapterList.addEventListener("keydown", (e) => {
+  e.stopPropagation(); // the player's own keys rest while the list is open
+  if (e.key === "Escape") {
+    showChapters(false);
+    chapterBtn.focus();
+  }
+  const move = { ArrowUp: "previousElementSibling", ArrowDown: "nextElementSibling" }[e.key];
+  if (!move) return;
+  e.preventDefault();
+  document.activeElement[move]?.focus();
+});
+
+scrub.addEventListener("pointermove", (e) => {
+  const el = $("hoverName");
+  const box = scrub.getBoundingClientRect();
+  const x = e.clientX - box.left;
+  const scene = sceneAt((x / Math.max(1, box.width)) * durationOf());
+  el.hidden = !scene || !!dragging;
+  if (el.hidden) return;
+  el.textContent = `${clock(scene.start)}  ${chapterName(scenes().indexOf(scene))}`;
+  el.style.left = `${Math.max(0, Math.min(box.width - el.offsetWidth, x - el.offsetWidth / 2))}px`;
+});
+scrub.addEventListener("pointerleave", () => {
+  $("hoverName").hidden = true;
+});
 
 // --- real frames, pulled from a second, hidden copy of the video
 
@@ -403,7 +455,7 @@ async function buildFilm() {
     const aspect = video.videoWidth / video.videoHeight;
     const ideal = filmEl.height * Math.max(0.6, aspect);
     const film = filmEl.getContext("2d");
-    // Break the strip where the scenes break, so each name sits on its own footage.
+    // Leave a gap in the strip wherever a chapter starts.
     const cuts = [0, ...scenes().map((s) => s.start).filter((t) => t > 0 && t < dur).sort((a, b) => a - b), dur];
     for (let c = 0; c < cuts.length - 1; c += 1) {
       const [from, to] = [cuts[c], cuts[c + 1]];
@@ -416,7 +468,8 @@ async function buildFilm() {
         if (run !== filmRun) return;
         const x = Math.round(left + (i * width) / count);
         const end = Math.round(left + ((i + 1) * width) / count);
-        drawCover(film, x, Math.max(1, end - x - (end < filmEl.width ? dpr : 0)), filmEl.height);
+        const gap = end >= filmEl.width ? 0 : i === count - 1 ? 3 * dpr : dpr;
+        drawCover(film, x, Math.max(1, end - x - gap), filmEl.height);
       }
     }
   } catch {

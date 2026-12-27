@@ -72,6 +72,17 @@
 .dock-tools { display: flex; align-items: center; gap: 2px; }
 .view-tools { margin-left: 6px; margin-right: -8px; }
 
+.chapter { display: inline-flex; align-items: center; gap: 6px; min-width: 0; height: 34px; padding: 0 8px; border-radius: 7px; font-weight: 550; }
+.chapter[hidden] { display: none; }
+.chapter:hover, .chapter[aria-expanded="true"] { background: var(--wash); }
+.chapter span { overflow: hidden; text-overflow: ellipsis; }
+.chapter i { flex: none; color: var(--muted); }
+.chapter svg { width: 14px; height: 14px; }
+.chapter-list { position: absolute; bottom: calc(100% - 6px); z-index: 5; width: max-content; min-width: 260px; max-width: min(440px, 100% - 14px); padding: 6px; overflow-y: auto; border-radius: 12px; background: var(--pop); box-shadow: var(--shadow); white-space: normal; }
+.chapter-list button { width: 100%; display: flex; gap: 12px; padding: 7px 10px; border-radius: 7px; text-align: left; }
+.chapter-list button:is(:hover, :focus-visible) { background: var(--wash); }
+.chapter-list button.now { background: var(--high); font-weight: 600; }
+
 .speed { height: 34px; padding: 0 8px; border: 0; border-radius: 7px; appearance: none; background: none; color: var(--soft-fg); text-align: center; text-align-last: center; cursor: pointer; font-variant-numeric: tabular-nums; }
 .speed:hover { background: var(--wash); color: var(--fg); }
 .speed option { background: var(--pop); color: var(--fg); }
@@ -85,12 +96,8 @@
 
 /* ------------------------------------------------------------- timeline */
 
-.timeline { flex: none; padding: 0 0 16px; user-select: none; }
-.tl-scenes { position: relative; height: 30px; }
-.tl-scenes button { position: absolute; top: 0; bottom: 0; padding: 0 8px 0 0; overflow: hidden; color: var(--muted); font-size: 13px; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
-.tl-scenes button:hover { color: var(--fg); }
-.tl-scenes button.now { color: var(--fg); font-weight: 550; }
-.scene-no { margin-right: 7px; color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+.timeline { position: relative; flex: none; padding: 0 0 28px; user-select: none; }
+.tl-name { position: absolute; bottom: 3px; max-width: 100%; overflow: hidden; color: var(--soft-fg); font-size: 12.5px; line-height: 18px; font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: pre; pointer-events: none; }
 .tl-track { position: relative; cursor: ew-resize; touch-action: none; }
 .tl-ticks { position: relative; height: 34px; color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
 .tl-ticks span { position: absolute; top: 0; transform: translateX(-50%); }
@@ -237,13 +244,15 @@
 .check { margin: 0 -10px; border-radius: 8px; }
 .check:not(.open):hover { background: var(--wash); }
 .check.open { padding-bottom: 10px; background: var(--high); }
-.check-row { width: 100%; min-height: 42px; display: flex; align-items: center; gap: 12px; padding: 0 10px; text-align: left; }
+.check-row { width: 100%; min-height: 42px; display: flex; align-items: flex-start; gap: 12px; padding: 9px 10px; text-align: left; }
+.check-row:has(.check-thumb) { align-items: center; padding-block: 0; }
 .step-no { width: 24px; height: 24px; flex: none; display: grid; place-items: center; border: 1.5px solid var(--stroke); border-radius: 50%; font-size: 12px; font-weight: 600; }
 .step-no svg { width: 14px; height: 14px; stroke-width: 2.4; }
 .check.open .step-no { border-color: var(--accent); background: var(--accent); color: var(--accent-fg); }
-.check-time { color: var(--accent-text); font-weight: 550; font-variant-numeric: tabular-nums; }
-.check-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.check.open .check-label { font-weight: 600; white-space: normal; }
+.check-time { flex: none; color: var(--accent-text); font-weight: 550; font-variant-numeric: tabular-nums; }
+.check-row:not(:has(.check-thumb)) > :is(.check-time, .check-label) { padding-top: 2px; }
+.check-label { min-width: 0; overflow-wrap: anywhere; }
+.check.open .check-label { font-weight: 600; }
 .check-body { padding: 0 10px 10px; }
 #yours { margin-bottom: 26px; }
 .dictate-status { margin-top: 8px; color: var(--muted); font-size: 13px; line-height: 1.4; }

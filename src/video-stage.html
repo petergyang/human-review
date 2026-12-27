@@ -39,9 +39,11 @@
       <div class="transport">
         <button type="button" id="play" class="icon-btn" data-icon="play" title="Play or pause (Space)" aria-label="Play or pause"></button>
         <span id="tc" class="tc"><span id="tcNow">00:00</span><span class="tc-frac" id="tcFrac">.00</span> / <span id="tcEnd">00:00</span></span>
-        <button type="button" id="prevFrame" class="icon-btn" data-icon="back" title="Previous frame" aria-label="Previous frame"></button>
+        <button type="button" id="chapter" class="chapter" title="All chapters" aria-haspopup="true" aria-expanded="false" hidden><span id="chapterName"></span><i data-icon="chevron"></i></button>
+        <div id="chapterList" class="chapter-list" hidden></div>
+        <button type="button" id="prevFrame" class="icon-btn push" data-icon="back" title="Previous frame" aria-label="Previous frame"></button>
         <button type="button" id="nextFrame" class="icon-btn" data-icon="forward" title="Next frame" aria-label="Next frame"></button>
-        <select id="speed" class="speed push" aria-label="Playback speed">
+        <select id="speed" class="speed" aria-label="Playback speed">
           <option value="0.25">0.25×</option>
           <option value="0.5">0.5×</option>
           <option value="0.75">0.75×</option>
@@ -56,7 +58,6 @@
       </div>
 
       <div class="timeline" id="timeline">
-        <div class="tl-scenes" id="sceneRow" hidden></div>
         <div class="tl-track" id="scrub" role="slider" tabindex="0" aria-label="Timeline" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0">
           <div class="tl-ticks" id="ticks"></div>
           <canvas class="tl-film" id="film"></canvas>
@@ -64,6 +65,7 @@
           <div class="tl-marks" id="marks"></div>
           <div class="tl-head" id="scrubHead"></div>
         </div>
+        <div class="tl-name" id="hoverName" hidden></div>
       </div>
     </main>
 
