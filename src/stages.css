@@ -41,6 +41,12 @@
 .pin.active { background: #fff; }
 .pin.active::after { border-top-color: #fff; }
 .pin.sent { opacity: 0.6; }
+.pin svg { width: 15px; height: 15px; stroke-width: 2.2; }
+.pin.under { margin-top: 6px; }
+.pin.under::after { bottom: auto; top: -5px; border-width: 0 4px 7px; border-top-width: 0; border-color: transparent transparent #a9a3ff; }
+.pin.under.active::after { border-color: transparent transparent #fff; }
+#playerSurface { cursor: crosshair; }
+.viewer:fullscreen #playerSurface { cursor: default; }
 
 /* ------------------------------------------------- rows under the media */
 

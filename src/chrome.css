@@ -229,6 +229,7 @@ textarea:focus { border-color: var(--accent); outline: none; }
 .stage { flex: 1; min-width: 0; min-height: 0; }
 
 .rail {
+  position: relative;
   flex: none;
   width: var(--rail-w);
   display: flex;
@@ -237,6 +238,11 @@ textarea:focus { border-color: var(--accent); outline: none; }
   background: var(--side);
 }
 body.collapsed .rail { display: none; }
+.rail-grip { position: absolute; top: 0; bottom: 0; left: -5px; width: 9px; z-index: 5; cursor: col-resize; touch-action: none; }
+.rail-grip::after { content: ""; position: absolute; top: 0; bottom: 0; left: 4px; width: 2px; background: var(--accent); opacity: 0; }
+.rail-grip:hover::after, .resizing .rail-grip::after { opacity: 1; }
+.resizing { cursor: col-resize; user-select: none; }
+.resizing iframe { pointer-events: none; }
 .rail-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 20px; }
 .rail-foot { flex: none; padding: 0 20px 20px; }
 .rail-foot textarea { min-height: 44px; max-height: 40vh; }
@@ -346,6 +352,7 @@ body.collapsed .rail { display: none; }
   .crumb-folder, .crumb-sep, .brand-name, .brand-sep { display: none; }
   .stage-switcher { margin-left: 4px; }
   .app { flex-direction: column; }
+  .rail-grip { display: none; }
   .rail { width: 100%; height: 40%; border-left: 0; border-top: 1px solid var(--line); }
   .rail-scroll { padding: 16px; }
   .rail-foot { padding: 0 16px 14px; }

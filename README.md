@@ -55,7 +55,7 @@ Review a page running on localhost:
 /human-review (localhost URL)
 ```
 
-Review a video. Step through what your agent wants you to check, or click any moment to comment on it:
+Review a video. Step through what your agent wants you to check, or click any moment on the timeline or any spot on the picture to comment on it:
 
 ```sh
 npx -y human-review path/to/draft.mp4

@@ -45,6 +45,7 @@ let sending = false;
 // else a moment. The label in the box always says which.
 let whole = false;
 let pinnedTime = null; // the moment the box is held at; null follows the playhead
+let spot = null; // { x, y, t }: the place on the picture the box is about
 let fps = 30;
 let openCheck = -1;
 let activeCommentId = "";
@@ -107,6 +108,7 @@ function renderTime() {
   $("tcFrac").textContent = `.${String(Math.floor(((t + 1e-6) % 1) * 100)).padStart(2, "0")}`;
   $("tcEnd").textContent = clock(dur);
   renderTarget();
+  renderPins();
   $("scrubHead").style.left = `${dur ? Math.min(100, (t / dur) * 100) : 0}%`;
   scrub.setAttribute("aria-valuemax", dur.toFixed(2));
   scrub.setAttribute("aria-valuenow", t.toFixed(2));
@@ -140,7 +142,7 @@ function pauseAt(t) {
 
 /** Moving by hand takes an empty composer along; a half-written comment stays put. */
 function stepTo(t) {
-  if (!composeText.value.trim()) pinnedTime = null;
+  if (!composeText.value.trim()) pinnedTime = spot = null;
   pauseAt(t);
 }
 
@@ -175,7 +177,7 @@ for (const type of ["loadeddata", "seeked"]) {
   });
 }
 video.addEventListener("play", () => {
-  if (!composeText.value.trim()) pinnedTime = null;
+  if (!composeText.value.trim()) pinnedTime = spot = null;
   setIcon($("play"), "pause");
   if (!raf) raf = requestAnimationFrame(tick);
 });
@@ -188,7 +190,13 @@ video.addEventListener("error", () => {
 });
 
 $("play").onclick = togglePlay;
-surface.onclick = togglePlay;
+surface.onclick = (e) => {
+  // Full screen has no comment box, so there a click still plays and pauses.
+  if (document.fullscreenElement) return togglePlay();
+  const rect = surface.getBoundingClientRect();
+  const at = (n, size) => Math.max(0, Math.min(1, n / Math.max(1, size)));
+  pinAt(at(e.clientX - rect.left, rect.width), at(e.clientY - rect.top, rect.height));
+};
 $("prevFrame").onclick = () => stepTo(video.currentTime - 1 / fps);
 $("nextFrame").onclick = () => stepTo(video.currentTime + 1 / fps);
 $("mute").onclick = () => {
@@ -385,23 +393,28 @@ const checkOf = (c) =>
 const commentsOnCheck = (check) => (page?.comments || []).filter((c) => checkOf(c) === check);
 const checkStatus = (check) => (commentsOnCheck(check).length ? "said" : page?.checkMarks?.[check.id] || "");
 
-/** Stop on the exact frame, with the comment box pointed at that suggestion. */
-function openPoint(i) {
+const LEAD_IN = 5; // seconds shown before a suggestion, so it is seen in context
+const leadIn = (check) => Math.max(0, check.t - LEAD_IN);
+
+/** Play up to and through a suggestion, with the comment box pointed at it. */
+function openPoint(i, { autoplay = true } = {}) {
   if (editing) finishEdit();
   topbar.openPanel();
   openCheck = i;
   whole = false;
-  pinnedTime = null;
+  pinnedTime = spot = null;
   activeCommentId = "";
-  pauseAt(checks()[i].t);
+  pauseAt(leadIn(checks()[i]));
   renderAll();
   document.querySelector(".check.open")?.scrollIntoView({ block: "nearest" });
   focusBox();
+  if (autoplay) play();
 }
 
 function closePoint() {
   if (editing) finishEdit();
   openCheck = -1;
+  spot = null;
   composeText.blur();
   renderAll();
 }
@@ -426,8 +439,9 @@ for (const [id, delta] of [["prevCheck", -1], ["nextCheck", 1]]) {
 /** On to the next suggestion without an answer, or done. */
 function openNext(from) {
   const next = nextOpen(checks(), checkStatus, from);
-  if (next >= 0) openPoint(next);
-  else closePoint();
+  if (next >= 0) return openPoint(next);
+  video.pause();
+  closePoint();
 }
 
 async function approvePoint(i) {
@@ -484,7 +498,7 @@ async function finishEdit({ keep = true } = {}) {
   editing = "";
   activeCommentId = "";
   composeText.value = "";
-  pinnedTime = null;
+  pinnedTime = spot = null;
   whole = false;
   if (!keep || !c || !feedback || feedback === c.feedback) return;
   try {
@@ -512,6 +526,7 @@ function openComment(c) {
   activeCommentId = c.id;
   openCheck = checks().indexOf(checkOf(c));
   if (!composeText.value.trim()) pinnedTime = null;
+  spot = null;
   if (isOverall(c)) renderAll();
   else {
     pauseAt(Number(c.t) || 0);
@@ -560,7 +575,7 @@ async function post(body) {
   }
 }
 
-function postAt(t, feedback, check) {
+function postAt(t, feedback, check, pin) {
   const scene = sceneAt(t);
   return post({
     kind: "timestamp",
@@ -568,13 +583,14 @@ function postAt(t, feedback, check) {
     timecode: timecode(t),
     ...(scene ? { scene: scene.id } : {}),
     ...(check ? { check: check.id } : {}),
+    ...(pin ? { x: pin.x, y: pin.y } : {}),
     feedback,
   });
 }
 
 // --------------------------------------------------------- the comment box
 
-const composeTime = () => pinnedTime ?? (video.currentTime || 0);
+const composeTime = () => spot?.t ?? pinnedTime ?? (video.currentTime || 0);
 
 function renderTarget() {
   const c = edited();
@@ -582,14 +598,58 @@ function renderTarget() {
   const check = c ? checkOf(c) : checks()[openCheck];
   const about = c ? isOverall(c) : whole;
   const time = c ? Number(c.t) || 0 : composeTime();
-  const text = (c ? "Editing  " : "") + (check ? `${clock(check.t)}  ${check.label}` : about ? "Whole video" : clock(time));
+  const text = (c ? "Editing  " : "") + (check ? `${clock(spot ? spot.t : check.t)}  ${check.label}` : about ? "Whole video" : clock(time)) + (spot ? "  Pinned" : "");
   if ($("target").textContent !== text) $("target").textContent = text;
   $("targetClear").hidden = whole && !c;
-  $("targetClear").title = c ? "Stop editing" : "Comment on the whole video instead";
+  $("targetClear").title = c ? "Stop editing" : spot ? "Remove the pin" : "Comment on the whole video instead";
   $("targetClear").setAttribute("aria-label", $("targetClear").title);
-  const ask = !check ? "Add a comment…" : checkStatus(check) ? "Add another comment…" : "Add a comment, or press Enter if it looks good";
+  const ask = spot ? "What should change here?" : !check ? "Add a comment, or click the video to pin one" : checkStatus(check) ? "Add another comment…" : "Add a comment, or press Enter if it looks good";
   if (composeText.placeholder !== ask) composeText.placeholder = ask;
   syncAdd();
+}
+
+/** Click the picture: stop there and point the box at that spot. */
+function pinAt(x, y) {
+  if (editing) finishEdit();
+  topbar.openPanel();
+  activeCommentId = "";
+  whole = false;
+  video.pause();
+  pinnedTime = null;
+  spot = { x, y, t: video.currentTime || 0 };
+  renderAll();
+  updateSend();
+  focusBox();
+}
+
+/** Pins show on the frame they were left on, never over a moving picture. */
+let pinsShown = "";
+function renderPins() {
+  const now = video.currentTime || 0;
+  const here = (p) => video.paused && typeof p?.x === "number" && Math.abs(p.t - now) < 0.06;
+  const pins = (page?.comments || []).filter(here).map((c) => ({ ...c, active: c.id === activeCommentId }));
+  if (here(spot)) pins.push({ ...spot, active: true });
+  const key = JSON.stringify([surface.offsetHeight, pins.map((p) => [p.id, p.x, p.y, p.active, p.sent, p.feedback])]);
+  if (key === pinsShown) return;
+  pinsShown = key;
+  surface.querySelectorAll(".pin").forEach((el) => el.remove());
+  for (const p of pins) {
+    const el = document.createElement("button");
+    el.type = "button";
+    // Too close to the top edge, the head hangs below the spot instead.
+    el.className = `pin${p.active ? " active" : ""}${p.sent ? " sent" : ""}${p.y * surface.offsetHeight < 38 ? " under" : ""}`;
+    el.style.left = `${p.x * 100}%`;
+    el.style.top = `${p.y * 100}%`;
+    el.title = p.feedback || "Your comment goes here";
+    el.setAttribute("aria-label", el.title);
+    setIcon(el, "chat");
+    el.onclick = (e) => {
+      e.stopPropagation();
+      if (p.id) editComment(p.id);
+      else focusBox();
+    };
+    surface.append(el);
+  }
 }
 
 /** A phone would throw its keyboard over the video on every tap. */
@@ -600,6 +660,7 @@ function focusBox() {
 /** Point the box at one moment and get ready to type. */
 function composeAt(t) {
   if (editing) finishEdit();
+  spot = null;
   pinnedTime = t;
   whole = false;
   openCheck = -1;
@@ -619,6 +680,12 @@ $("targetClear").onclick = () => {
     finishEdit({ keep: false });
     return closePoint();
   }
+  if (spot) {
+    if (composeText.value.trim()) pinnedTime = spot.t;
+    spot = null;
+    renderAll();
+    return focusBox();
+  }
   whole = true;
   openCheck = -1;
   renderAll();
@@ -626,7 +693,7 @@ $("targetClear").onclick = () => {
 };
 
 let saving = false;
-const syncAdd = () => renderAdd(composeAdd, { text: composeText.value, canApprove: openCheck >= 0 && !checkStatus(checks()[openCheck]), saving, editing: !!editing });
+const syncAdd = () => renderAdd(composeAdd, { text: composeText.value, canApprove: !spot && openCheck >= 0 && !checkStatus(checks()[openCheck]), saving, editing: !!editing });
 
 /** Enter: save what is typed, or accept the open suggestion if nothing is. */
 async function submit() {
@@ -638,7 +705,7 @@ async function submit() {
     return from >= 0 ? openNext(from) : closePoint();
   }
   const typed = composeText.value.trim();
-  if (!typed) return openCheck >= 0 ? approvePoint(openCheck) : undefined;
+  if (!typed) return openCheck >= 0 && !spot ? approvePoint(openCheck) : undefined;
   dictation.stop();
   await filing;
   const feedback = composeText.value.trim();
@@ -646,11 +713,12 @@ async function submit() {
   saving = true;
   syncAdd();
   const at = openCheck;
-  const saved = at >= 0 ? await postAt(checks()[at].t, feedback, checks()[at]) : whole ? await post({ kind: "overall", feedback }) : await postAt(composeTime(), feedback);
+  const pin = spot;
+  const saved = at >= 0 ? await postAt(pin?.t ?? checks()[at].t, feedback, checks()[at], pin) : whole ? await post({ kind: "overall", feedback }) : await postAt(composeTime(), feedback, null, pin);
   saving = false;
   if (!saved) return syncAdd();
   composeText.value = "";
-  pinnedTime = null;
+  pinnedTime = spot = null;
   whole = false;
   if (at >= 0) openNext(at);
   else closePoint();
@@ -674,9 +742,9 @@ composeText.addEventListener("keydown", (e) => {
       finishEdit({ keep: false });
       return closePoint();
     }
-    const had = composeText.value;
+    const had = composeText.value || spot;
     composeText.value = "";
-    pinnedTime = null;
+    pinnedTime = spot = null;
     if (had && openCheck >= 0) renderAll();
     else closePoint();
   }
@@ -779,9 +847,10 @@ addEventListener("keydown", (e) => {
     submit();
     return;
   }
-  if (/^Arrow(Up|Down)$/.test(e.key) && checks().length) {
+  // With suggestions, all four arrows step through them; Shift still moves the film.
+  if (/^Arrow/.test(e.key) && checks().length && !(e.shiftKey && /Left|Right/.test(e.key))) {
     e.preventDefault();
-    stepCheck(e.key === "ArrowUp" ? -1 : 1);
+    stepCheck(/Up|Left/.test(e.key) ? -1 : 1);
     return;
   }
   const jump = e.shiftKey ? 1 : 1 / fps;
@@ -813,12 +882,13 @@ const topbar = initTopbar({
   onEnd: endReview,
   shortcuts: [
     ["Play or pause", "Space"],
-    ["Step one frame", "←", "→"],
+    ["Previous, next suggestion", "←", "→"],
+    ["One frame, without suggestions", "←", "→"],
     ["Jump one second", "⇧", "←", "→"],
     ["Slower, faster", "<", ">"],
     ["Comment here", "C"],
+    ["Pin a comment to a spot", "Click"],
     ["Looks good, next", "↵"],
-    ["Previous, next suggestion", "↑", "↓"],
     ["Open a suggestion", "1", "–", "9"],
     ["Mute", "M"],
     ["Full screen", "F"],
@@ -854,10 +924,12 @@ async function boot() {
     renderAll();
   });
   video.src = `${page.mediaUrl}?v=${page.mediaVersion || Date.now()}`;
-  video.addEventListener("loadedmetadata", () => {
-    if (openCheck < 0 && !composeText.value && nextOpen(checks(), checkStatus) >= 0) openNext(-1);
-  }, { once: true });
+  // Ready to type before the video has loaded; the frame catches up after.
+  video.addEventListener("loadedmetadata", () => openCheck >= 0 && seek(leadIn(checks()[openCheck])), { once: true });
   renderAll();
+  const first = nextOpen(checks(), checkStatus);
+  if (first >= 0) openPoint(first, { autoplay: false });
+  else focusBox();
 
   const es = new EventSource(`/events/${sessionId}`);
   es.addEventListener("agent", (ev) => {

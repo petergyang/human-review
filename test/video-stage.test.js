@@ -107,12 +107,13 @@ test("video stage: range streaming, metadata, timestamped comments, and approval
     method: "POST",
     route: `/api/page/${key}/comment`,
     headers: { "x-human-review-token": token },
-    body: { kind: "timestamp", t: 7.5, scene: "s2", feedback: "Tighten cut here" },
+    body: { kind: "timestamp", t: 7.5, scene: "s2", x: 0.82345, y: 1.4, feedback: "Tighten cut here" },
   });
   assert.equal(c1.status, 200);
   const { comment } = JSON.parse(c1.raw);
   assert.equal(comment.timecode, "0:07.50");
   assert.equal(comment.scene, "s2");
+  assert.deepEqual([comment.x, comment.y], [0.8235, 1]);
 
   const sent = await request(port, {
     method: "POST",
@@ -133,6 +134,7 @@ test("video stage: range streaming, metadata, timestamped comments, and approval
   assert.equal(batch.approved, false);
   assert.equal(batch.comments.length, 1);
   assert.equal(batch.comments[0].timecode, "0:07.50");
+  assert.deepEqual([batch.comments[0].x, batch.comments[0].y], [0.8235, 1]);
   assert.equal(batch.comments[0].feedback, "Tighten cut here");
   assert.equal(batch.overall_note, "Great pacing overall");
   assert.equal(batch.checks[0].status, "commented");

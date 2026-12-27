@@ -5,7 +5,7 @@ description: Open a local video file (.mp4, .mov, .webm) in the browser for fram
 
 # review-video
 
-Open any local video in the browser using `human-review`'s Video Stage so the user can scrub frame by frame, click any moment to comment on it, step through the points you suggest they check (`checks`), or approve the cut — and send the whole batch back to your agent.
+Open any local video in the browser using `human-review`'s Video Stage so the user can scrub frame by frame, click any moment to comment on it, click the picture to pin a comment to a spot, step through the points you suggest they check (`checks`), or approve the cut — and send the whole batch back to your agent.
 
 ## Using MCP (preferred when configured)
 
@@ -39,7 +39,8 @@ If the `human-review` MCP server is connected:
   "target": "/abs/path/to/draft.mp4",
   "approved": false,
   "comments": [
-    { "id": "c_1", "t": 12.4, "timecode": "0:12.40", "scene": "s2", "feedback": "Tighten the pause before this cut" }
+    { "id": "c_1", "t": 12.4, "timecode": "0:12.40", "scene": "s2", "feedback": "Tighten the pause before this cut" },
+    { "id": "c_2", "t": 18.2, "timecode": "0:18.20", "x": 0.82, "y": 0.11, "feedback": "Move this logo down a bit" }
   ],
   "overall_note": "Music feels a touch loud in the intro"
 }
@@ -47,6 +48,7 @@ If the `human-review` MCP server is connected:
 
 ## Rules
 
+- `x` and `y` appear when the user clicked the picture. They mark that spot on the frame at `t`, from 0 to 1 starting at the top-left. Look at that frame before you change anything.
 - `overall_note` is about the whole video and may be dictated. Treat numbered items in it as separate notes, read past transcription slips, and match any moments it describes to the cut.
 - `checks` appear to the user as **Review**, one at a time: `[{ "t": 12.4, "label": "Train crossing", "note": "Should we hold this longer?" }]`. The user presses Enter for "Looks good" or types a comment. The batch returns each with a `status`: work on `commented` points, and leave `approved` and `unreviewed` ones as they are. Do not ask about them again.
 - `approved: true` with no comments or overall note means the user clicked **Approve** — acknowledge and confirm you are done.

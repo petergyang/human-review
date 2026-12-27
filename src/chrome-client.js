@@ -987,5 +987,7 @@ function connect() {
     history.replaceState({ key: bootstrap.key }, "", `/s/${state.sessionId}?key=${encodeURIComponent(bootstrap.key)}`);
   } catch {}
   await loadPage(bootstrap.key);
+  // Ready to type, except on a phone, where it would throw up the keyboard.
+  if (!matchMedia("(pointer: coarse)").matches) $("composeText").focus();
   connect();
 })();

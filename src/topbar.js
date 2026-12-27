@@ -462,6 +462,56 @@ export function isSwitchingSession() {
   return switchingSession;
 }
 
+const WIDTH_KEY = "human-review:rail-width";
+
+/** Drag the side panel's edge to resize it; double-click for the usual width. */
+function initPanelResize() {
+  const rail = document.getElementById("rail");
+  if (!rail) return;
+  const grip = document.createElement("div");
+  grip.className = "rail-grip";
+  grip.title = "Drag to resize";
+  rail.prepend(grip);
+  const root = document.documentElement;
+  let width = 0;
+  const apply = (px) => {
+    width = Math.round(Math.max(280, px));
+    root.style.setProperty("--rail-w", `min(${width}px, 60vw)`);
+  };
+  const store = () => {
+    try {
+      if (width) localStorage.setItem(WIDTH_KEY, String(width));
+      else localStorage.removeItem(WIDTH_KEY);
+    } catch {}
+  };
+  try {
+    const saved = Number(localStorage.getItem(WIDTH_KEY));
+    if (saved > 0) apply(saved);
+  } catch {}
+
+  let from = null;
+  grip.addEventListener("pointerdown", (e) => {
+    if (e.button) return;
+    e.preventDefault(); // keeps the cursor in the comment box
+    from = { x: e.clientX, width: rail.offsetWidth };
+    grip.setPointerCapture(e.pointerId);
+    document.body.classList.add("resizing");
+  });
+  grip.addEventListener("pointermove", (e) => {
+    if (from && e.clientX !== from.x) apply(Math.min(innerWidth * 0.6, from.width + from.x - e.clientX));
+  });
+  grip.addEventListener("lostpointercapture", () => {
+    from = null;
+    document.body.classList.remove("resizing");
+    store();
+  });
+  grip.addEventListener("dblclick", () => {
+    width = 0;
+    root.style.removeProperty("--rail-w");
+    store();
+  });
+}
+
 export function initTopbar({ sessionId, token, mode, onSend, onEnd, shortcuts = [] }) {
   const switcher = document.getElementById("stageSwitcher");
   const more = document.getElementById("stageMore");
@@ -471,6 +521,7 @@ export function initTopbar({ sessionId, token, mode, onSend, onEnd, shortcuts = 
 
   hydrateIcons();
   const panel = initPanelToggle(mode);
+  initPanelResize();
 
   const isCurrent = (entry) => Array.isArray(entry.session_ids) && entry.session_ids.includes(sessionId);
 

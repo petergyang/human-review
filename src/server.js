@@ -542,6 +542,7 @@ export function createServer() {
             t: Number(c.t) || 0,
             timecode: c.timecode || formatTimecode(c.t),
             ...(c.scene ? { scene: c.scene } : {}),
+            ...(typeof c.x === "number" && typeof c.y === "number" ? { x: c.x, y: c.y } : {}),
             ...(checkOf(entryPage, c) ? { suggestion: checkOf(entryPage, c).label } : {}),
             feedback: c.feedback,
           }));
@@ -566,7 +567,7 @@ export function createServer() {
           sent_at: new Date(sentAt).toISOString(),
           next_step: approved
             ? "The reviewer approved this video cut with no notes. Acknowledge this batch and confirm you are done."
-            : "Apply these timestamped video notes to the edit or project (in `checks`, only `commented` points need work), render the next draft to the same path if applicable, then acknowledge this batch (`--ack` or `ack_review_feedback`) and wait for the next pass.",
+            : "Apply these timestamped video notes to the edit or project (in `checks`, only `commented` points need work; `x` and `y` mark the spot on the frame at `t`, as 0..1 from the top-left), render the next draft to the same path if applicable, then acknowledge this batch (`--ack` or `ack_review_feedback`) and wait for the next pass.",
         };
       } else {
         const items = listPhotoItems(entryPage.file);
@@ -1285,6 +1286,12 @@ export function createServer() {
           };
           const check = (page.meta?.checks || []).find((c) => c.id === body.check);
           if (check && !isOverall(comment)) comment.check = check.id;
+          const onPicture = [body.x, body.y].every((n) => n !== undefined && n !== null && n !== "" && Number.isFinite(Number(n)));
+          const placePin = () => {
+            if (!onPicture) return;
+            comment.x = Number(Math.min(1, Math.max(0, Number(body.x))).toFixed(4));
+            comment.y = Number(Math.min(1, Math.max(0, Number(body.y))).toFixed(4));
+          };
           if (isOverall(comment)) {
             comment.quote = "";
             comment.anchor = null;
@@ -1293,15 +1300,13 @@ export function createServer() {
             comment.kind = "timestamp";
             comment.t = Number(t.toFixed(3));
             comment.timecode = String(body.timecode || formatTimecode(t));
+            placePin();
             if (body.scene) comment.scene = String(body.scene);
             if (!comment.quote) comment.quote = comment.timecode;
           } else if (allowedKind === "pin" || page.mode === "photo") {
             comment.kind = "pin";
             comment.file = String(body.file || path.basename(page.file));
-            if (Number.isFinite(Number(body.x)) && Number.isFinite(Number(body.y))) {
-              comment.x = Number(Math.min(1, Math.max(0, Number(body.x))).toFixed(4));
-              comment.y = Number(Math.min(1, Math.max(0, Number(body.y))).toFixed(4));
-            }
+            placePin();
             if (body.t !== undefined && body.t !== null && body.t !== "" && Number.isFinite(Number(body.t))) {
               const t = Math.max(0, Number(body.t));
               comment.t = Number(t.toFixed(3));
