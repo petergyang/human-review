@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Human Review · Docs</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='2' y='2' width='7' height='20' rx='2' fill='%238f86f5'/%3E%3Crect x='15' y='2' width='7' height='20' rx='2' fill='%23aaa3ff'/%3E%3Cpath d='M2 12 22 5v7L2 19Z' fill='%23bcb6ff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/chrome.css">
+  <link rel="stylesheet" href="/stages.css">
+</head>
+<body class="start" data-token="__TOKEN__">
+  <header class="topbar">
+    <div class="topbar-left">
+      <i class="brand-mark" data-icon="logo"></i>
+      <span class="brand-name">Human Review</span>
+    </div>
+    <div></div>
+    <div class="topbar-right"><button type="button" class="icon-btn" id="theme"></button></div>
+  </header>
+
+  <main class="start-main">
+    <div class="start-drop" id="drop">
+      <h1>What do you want to review?</h1>
+      <p>A video, an image, a Markdown file or a web page.</p>
+      <button type="button" id="pick" class="btn-primary" hidden>Choose a file</button>
+      <p class="start-hint">Or drag one in. You'll review a copy, so choose the file instead if your agent should change the original.</p>
+    </div>
+    <form id="byPath" class="start-path">
+      <input id="path" type="text" placeholder="Paste a file path or a localhost link" aria-label="File path or localhost link" autocomplete="off" spellcheck="false">
+      <button type="submit" class="btn-ghost">Open</button>
+    </form>
+    <p class="start-status" id="status" role="status" hidden></p>
+    <section id="recentBox" hidden>
+      <h2 class="rail-title">Recent</h2>
+      <div id="recent"></div>
+    </section>
+  </main>
+
+  <script type="module" src="/start.js"></script>
+</body>
+</html>

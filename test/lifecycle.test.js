@@ -104,7 +104,7 @@ const htmlFile = (name, body = "<p>Alpha</p><p>Beta</p>") => {
   return file;
 };
 
-test("closing the tab ends the review and releases the waiting poll with the unsent counts", async (t) => {
+test("a tab that stays closed past the grace releases the waiting poll with the unsent counts", async (t) => {
   const file = htmlFile("close.html");
   const { port, token, dispose } = await start(0);
   t.after(() => dispose());

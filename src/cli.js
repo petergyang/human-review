@@ -12,15 +12,21 @@ const pkg = JSON.parse(fs.readFileSync(path.join(here, "..", "package.json"), "u
 
 const HELP = `human-review ${pkg.version}
 
+  human-review                        Open the start screen, to pick or drop in a file
   human-review <target> [options]     Open a doc, localhost URL, video, image, or photo folder for review
       --mode <docs|video|photo>    Override automatic stage detection
       --title <text>               Display title for the review header
       --scenes <file.json>         Video scene bands JSON file
       --checks <file.json>         Suggestions to review, for a video or photos
       --no-open                    Start the session and print the URL without opening a browser
-  human-review poll <target>          Block until the user hits Send, then print the batch as JSON
+  human-review poll <target>          Wait for the user: prints a message to answer or a batch of changes, as JSON
       --ack                        Acknowledge the last batch, then wait for the next
-      --timeout <secs>             Give up with {"status":"timeout"} after this long (default: wait for Send)
+      --timeout <secs>             Give up with {"status":"timeout"} after this long (default: keep waiting)
+  human-review reply <target> <id> "<text>" [<id> "<text>" ...]
+                                      Answer comments; the user sees it under each one
+      --open                       Leave the comment open after this batch, because it needs an answer
+      <id>@<seconds>               Say where the fix is in the new cut of a video
+      <id>@"new words"             Say where the fix is in a doc
   human-review status <target>        Report whether feedback is waiting, without blocking
   human-review ack <target>           Acknowledge the latest feedback batch without blocking
   human-review mcp                    Run the stdio MCP server (for Claude, Codex, Antigravity, Cursor)
@@ -135,7 +141,7 @@ async function openCommand(args) {
   const label = target.kind === "url" ? target.value : path.basename(target.value);
   console.log(`Reviewing ${label}${body.mode && body.mode !== "docs" ? ` (${body.mode})` : ""}`);
   console.log(url);
-  console.log(`\nWaiting for feedback? Run this in the background; it exits when the user hits Send:\n  human-review poll ${shellQuote(target.value)}`);
+  console.log(`\nWaiting for feedback? Run this in the background; it exits when the user writes to you:\n  human-review poll ${shellQuote(target.value)}`);
 }
 
 function writeStdout(text) {
@@ -162,7 +168,7 @@ async function pollCommand(input, { ack = false, timeoutSecs = 0 } = {}) {
   let server = await ensureServer();
 
   const label = /^https?:\/\//i.test(target) ? target : path.basename(target);
-  process.stderr.write(`Waiting for feedback on ${label} — comment in the browser, then hit Send.\n`);
+  process.stderr.write(`Waiting for feedback on ${label} — comment in the browser.\n`);
 
   const bounded = timeoutSecs > 0;
   const started = Date.now();
@@ -209,6 +215,37 @@ async function statusCommand(input) {
   process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
 }
 
+async function replyCommand(args) {
+  const open = args.includes("--open");
+  const [input, ...rest] = args.filter((a) => a !== "--open");
+  if (!input || !rest.length || rest.length % 2) throw new Error('Usage: human-review reply <target> <id> "<text>" [<id> "<text>" ...] [--open]');
+  const replies = [];
+  for (let i = 0; i < rest.length; i += 2) {
+    // "c_1@14.2" or "c_1@new words": where the fix is.
+    const [, id, , at] = /^([^@]+)(@([\s\S]+))?$/.exec(rest[i]) || [];
+    const where = !at ? {} : Number.isFinite(Number(at)) ? { t: Number(at) } : { quote: at };
+    replies.push({ id: id || rest[i], text: rest[i + 1], ...where });
+  }
+  const server = await ensureServer();
+  const res = await request(
+    server,
+    { method: "POST", path: "/api/reply", headers: { "content-type": "application/json" } },
+    { target: canonicalTarget(input).value, replies, open }
+  );
+  const body = JSON.parse(res.raw || "{}");
+  if (res.status !== 200) throw new Error(body.error || "Could not save the reply.");
+  process.stdout.write(`${JSON.stringify(body, null, 2)}\n`);
+}
+
+/** No file yet: let the person pick one. */
+async function startCommand() {
+  const server = await ensureServer();
+  const res = await request(server, { method: "POST", path: "/api/start" });
+  const url = `http://127.0.0.1:${server.port}${JSON.parse(res.raw).path}`;
+  openBrowser(url);
+  console.log(`Pick a file to review:\n${url}\n\nRun human-review --help for every command.`);
+}
+
 async function ackCommand(input) {
   const target = canonicalTarget(input).value;
   const server = await ensureServer();
@@ -226,7 +263,7 @@ async function ackCommand(input) {
 
 const argv = process.argv.slice(2);
 
-if (argv.length === 0 || argv[0] === "--help" || argv[0] === "-h" || argv[0] === "help") {
+if (argv[0] === "--help" || argv[0] === "-h" || argv[0] === "help") {
   console.log(HELP);
   process.exit(0);
 }
@@ -247,7 +284,11 @@ process.on("SIGINT", () => {
 });
 
 try {
-  if (argv[0] === "poll") {
+  if (argv.length === 0) {
+    await startCommand();
+  } else if (argv[0] === "reply") {
+    await replyCommand(argv.slice(1));
+  } else if (argv[0] === "poll") {
     const { file, ack, timeoutSecs } = parsePollArgs(argv.slice(1));
     if (!file) throw new Error("Usage: human-review poll <target> [--ack] [--timeout <secs>]");
     await pollCommand(file, { ack, timeoutSecs });

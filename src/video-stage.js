@@ -1,5 +1,7 @@
 import {
+  agentPrompt,
   buildNote,
+  connectEvents,
   initDictation,
   initTheme,
   initTopbar,
@@ -7,9 +9,11 @@ import {
   isSent,
   isSubmitEnter,
   isSwitchingSession,
+  isUnread,
   isTyping,
   makeApi,
-  offerLeftover,
+  makeDraft,
+  openTarget,
   renderSend,
   renderTargetCrumb,
   renderTopAgentState,
@@ -45,6 +49,7 @@ let sending = false;
 // else a moment. The label in the box always says which.
 let whole = false;
 let pinnedTime = null; // the moment the box is held at; null follows the playhead
+let range = null; // { from, to }: the stretch of the timeline the box is about
 let spot = null; // { x, y, t }: the place on the picture the box is about
 let fps = 30;
 let openCheck = -1;
@@ -140,9 +145,15 @@ function pauseAt(t) {
   seek(t);
 }
 
+/** Let the box follow the playhead again. */
+function clearAim() {
+  if (range) showRanges(null);
+  pinnedTime = spot = range = null;
+}
+
 /** Moving by hand takes an empty composer along; a half-written comment stays put. */
 function stepTo(t) {
-  if (!composeText.value.trim()) pinnedTime = spot = null;
+  if (!composeText.value.trim()) clearAim();
   pauseAt(t);
 }
 
@@ -177,7 +188,7 @@ for (const type of ["loadeddata", "seeked"]) {
   });
 }
 video.addEventListener("play", () => {
-  if (!composeText.value.trim()) pinnedTime = spot = null;
+  if (!composeText.value.trim()) clearAim();
   setIcon($("play"), "pause");
   if (!raf) raf = requestAnimationFrame(tick);
 });
@@ -220,22 +231,53 @@ new ResizeObserver(() => {
 
 // ---------------------------------------------------------------- timeline
 
-let dragging = false;
+// Drag along the times to scrub, or across the film to mark a stretch of it.
+let dragging = null; // { x, t, film }
+const MIN_DRAG = 6; // pixels, so a shaky click is still a click
 const scrubTo = (e) => {
   const rect = scrub.getBoundingClientRect();
   seek(((e.clientX - rect.left) / Math.max(1, rect.width)) * durationOf());
 };
+const dragged = (e) => {
+  if (!dragging.film || (!dragging.wide && Math.abs(e.clientX - dragging.x) < MIN_DRAG)) return null;
+  dragging.wide = true;
+  const [from, to] = [dragging.t, video.currentTime].sort((a, b) => a - b);
+  return { from, to };
+};
 scrub.addEventListener("pointerdown", (e) => {
   if (e.target.closest(".mark")) return;
-  dragging = true;
   scrub.setPointerCapture(e.pointerId);
   scrubTo(e);
+  dragging = { x: e.clientX, t: video.currentTime, film: !!e.target.closest("#film, #ranges") };
 });
-scrub.addEventListener("pointermove", (e) => dragging && scrubTo(e));
-scrub.addEventListener("lostpointercapture", () => {
-  if (dragging) composeAt(video.currentTime);
-  dragging = false;
+scrub.addEventListener("pointermove", (e) => {
+  if (!dragging) return;
+  video.pause();
+  scrubTo(e);
+  showRanges(dragged(e));
 });
+scrub.addEventListener("lostpointercapture", (e) => {
+  if (!dragging) return;
+  const stretch = dragged(e);
+  dragging = null;
+  composeAt(video.currentTime, stretch && stretch.to - stretch.from >= 0.1 ? stretch : null);
+});
+
+/** Light up the stretches of film that comments cover, and the one being marked. */
+function showRanges(live = range) {
+  const dur = durationOf();
+  if (!dur) return;
+  const saved = (page?.comments || []).filter((c) => c.t_end).map((c) => ({ from: Number(c.t), to: c.t_end, id: c.id }));
+  $("ranges").replaceChildren(
+    ...[...saved, ...(live ? [{ ...live, live: true }] : [])].map((r) => {
+      const el = document.createElement("span");
+      el.className = `tl-range${r.live || r.id === activeCommentId ? " live" : ""}`;
+      el.style.left = `${(r.from / dur) * 100}%`;
+      el.style.width = `${((Math.min(r.to, dur) - r.from) / dur) * 100}%`;
+      return el;
+    })
+  );
+}
 
 function renderTimeline() {
   const dur = durationOf();
@@ -294,9 +336,10 @@ function renderTimeline() {
   const onSpot = (c) => !!checkOf(c);
   const loose = (page.comments || [])
     .filter((c) => !onSpot(c) && !isOverall(c))
-    .map((c) => mark(Number(c.t) || 0, "said-at", `${clock(c.t)}  ${c.feedback}`, () => editComment(c.id)));
+    .map((c) => mark(Number(c.t) || 0, "said-at", `${spanOf(c)}  ${c.feedback}`, () => editComment(c.id)));
   $("marks").replaceChildren(...loose, ...spots);
 
+  showRanges();
   sceneShown = "";
   renderTime();
 }
@@ -390,7 +433,11 @@ function drawCover(to, x, w, h) {
 const isOverall = (c) => c.kind === "overall";
 const checkOf = (c) =>
   isOverall(c) ? undefined : checks().find((k) => (c.check ? c.check === k.id : Math.abs((Number(c.t) || 0) - k.t) < 0.06));
-const commentsOnCheck = (check) => (page?.comments || []).filter((c) => checkOf(c) === check);
+/** Everything on the page: what is open, and what the last changes settled. */
+const allComments = () => [...(page?.comments || []), ...(page?.done || [])];
+/** "00:12", or "00:12 to 00:18" for a comment on a stretch. */
+const spanOf = (c) => (c.t_end ? `${clock(c.t)} to ${clock(c.t_end)}` : clock(c.t));
+const commentsOnCheck = (check) => allComments().filter((c) => checkOf(c) === check);
 const checkStatus = (check) => (commentsOnCheck(check).length ? "said" : page?.checkMarks?.[check.id] || "");
 
 const LEAD_IN = 5; // seconds shown before a suggestion, so it is seen in context
@@ -402,7 +449,7 @@ function openPoint(i, { autoplay = true } = {}) {
   topbar.openPanel();
   openCheck = i;
   whole = false;
-  pinnedTime = spot = null;
+  clearAim();
   activeCommentId = "";
   pauseAt(leadIn(checks()[i]));
   renderAll();
@@ -415,6 +462,7 @@ function closePoint() {
   if (editing) finishEdit();
   openCheck = -1;
   spot = null;
+  range = null;
   composeText.blur();
   renderAll();
 }
@@ -470,10 +518,12 @@ function renderChecks() {
 
 // ---------------------------------------------------------------- comments
 
-let editing = ""; // the saved comment being reworded in the box
-const edited = () => (page?.comments || []).find((c) => c.id === editing);
+let editing = ""; // the saved comment the box is about
+const edited = () => allComments().find((c) => c.id === editing);
+/** Until the agent reads a comment it can be reworded. After that you write back. */
+const replying = (c = edited()) => !!c && !isUnread(c);
 
-/** Clicking a comment brings it back to the box, pointed at what it is about. */
+/** Clicking a comment points the box at it, and shows what it is about. */
 async function editComment(id) {
   if (editing === id) return composeText.focus();
   if (editing) finishEdit();
@@ -481,12 +531,14 @@ async function editComment(id) {
     await submit();
     if (composeText.value.trim()) return;
   }
-  const c = (page.comments || []).find((x) => x.id === id);
+  if (allComments().find((x) => x.id === id)?.state === "done" && page.newVersion) await loadCut();
+  const c = allComments().find((x) => x.id === id);
   if (!c) return;
   topbar.openPanel();
   openComment(c);
   editing = id;
-  fillBox(composeText, c.feedback);
+  if (replying(c)) focusBox();
+  else fillBox(composeText, c.feedback);
   renderAll();
 }
 
@@ -495,14 +547,18 @@ async function finishEdit({ keep = true } = {}) {
   dictation.stop();
   const c = edited();
   const feedback = composeText.value.trim();
+  const back = replying(c);
   editing = "";
   activeCommentId = "";
   composeText.value = "";
-  pinnedTime = spot = null;
+  clearAim();
   whole = false;
-  if (!keep || !c || !feedback || feedback === c.feedback) return;
+  if (!keep || !c || !feedback || (!back && feedback === c.feedback)) return;
   try {
-    const res = await api(`/api/page/${pageKey}/comment/${encodeURIComponent(c.id)}`, { method: "PATCH", body: { feedback } });
+    const path = `/api/page/${pageKey}/comment/${encodeURIComponent(c.id)}`;
+    const res = back
+      ? await api(path, { method: "POST", body: { reply: feedback, sessionId, ask: !shipping } })
+      : await api(path, { method: "PATCH", body: { feedback } });
     page = res.page;
     toastEdit(res.delivery);
   } catch (err) {
@@ -515,21 +571,21 @@ async function finishEdit({ keep = true } = {}) {
   renderAll();
 }
 
-/** Typed text that sending would add to what is already waiting. */
+/** Typed text that would add to what is already counted. */
 function typedIsNew() {
-  const text = composeText.value.trim();
   const c = edited();
-  return !!text && (!c || (c.sent && text !== c.feedback));
+  return !!composeText.value.trim() && (!c || c.sent || c.state === "done");
 }
 
 function openComment(c) {
   activeCommentId = c.id;
   openCheck = checks().indexOf(checkOf(c));
   if (!composeText.value.trim()) pinnedTime = null;
-  spot = null;
-  if (isOverall(c)) renderAll();
+  spot = range = null;
+  if (isOverall(c) && c.fixed_t === undefined) renderAll();
   else {
-    pauseAt(Number(c.t) || 0);
+    // A finished comment opens on its fix, which may have moved in the new cut.
+    pauseAt(Number(c.fixed_t ?? c.t) || 0);
     renderAll();
   }
 }
@@ -537,9 +593,9 @@ function openComment(c) {
 function noteFor(c, kind = isOverall(c) ? "general" : "time") {
   return buildNote({
     kind,
-    marker: clock(c.t),
-    text: c.feedback,
-    sent: c.sent,
+    marker: clock(c.fixed_t ?? c.t),
+    text: c.t_end ? `${spanOf(c)}  ${c.feedback}` : c.feedback,
+    comment: c,
     active: activeCommentId === c.id,
     onEdit: () => editComment(c.id),
     onDelete: async () => {
@@ -551,7 +607,7 @@ function noteFor(c, kind = isOverall(c) ? "general" : "time") {
 }
 
 function renderComments() {
-  const comments = (page.comments || []).filter((c) => !checkOf(c)).sort((a, b) => (Number(a.t) || 0) - (Number(b.t) || 0));
+  const comments = allComments().filter((c) => !checkOf(c)).sort((a, b) => (Number(a.t) || 0) - (Number(b.t) || 0));
   $("yours").hidden = !comments.length;
   $("count").textContent = String(comments.length);
   $("cards").replaceChildren(...comments.map((c) => noteFor(c)));
@@ -562,12 +618,12 @@ function updateSend() {
   const sent = !count && isSent(agentState);
   sendBtn.disabled = sending || sent;
   const waiting = checks().some((k) => !checkStatus(k));
-  renderSend(count ? "Send feedback" : sent ? "Sent" : waiting ? "Approve all" : "Approve", count, waiting);
+  renderSend(count ? "Make changes" : sent ? (agentState === "working" ? "Making changes" : "Sent") : waiting ? "Approve all" : "Approve", count, waiting);
 }
 
 async function post(body) {
   try {
-    page = (await api(`/api/page/${pageKey}/comment`, { method: "POST", body })).page;
+    page = (await api(`/api/page/${pageKey}/comment`, { method: "POST", body: { ...body, sessionId, ask: !shipping } })).page;
     return true;
   } catch (err) {
     toast(err.message);
@@ -575,12 +631,13 @@ async function post(body) {
   }
 }
 
-function postAt(t, feedback, check, pin) {
+function postAt(t, feedback, check, pin, stretch) {
   const scene = sceneAt(t);
   return post({
     kind: "timestamp",
     t: Number(t.toFixed(3)),
     timecode: timecode(t),
+    ...(stretch ? { t_end: Number(stretch.to.toFixed(3)) } : {}),
     ...(scene ? { scene: scene.id } : {}),
     ...(check ? { check: check.id } : {}),
     ...(pin ? { x: pin.x, y: pin.y } : {}),
@@ -590,7 +647,7 @@ function postAt(t, feedback, check, pin) {
 
 // --------------------------------------------------------- the comment box
 
-const composeTime = () => spot?.t ?? pinnedTime ?? (video.currentTime || 0);
+const composeTime = () => spot?.t ?? range?.from ?? pinnedTime ?? (video.currentTime || 0);
 
 function renderTarget() {
   const c = edited();
@@ -598,12 +655,14 @@ function renderTarget() {
   const check = c ? checkOf(c) : checks()[openCheck];
   const about = c ? isOverall(c) : whole;
   const time = c ? Number(c.t) || 0 : composeTime();
-  const text = (c ? "Editing  " : "") + (check ? `${clock(spot ? spot.t : check.t)}  ${check.label}` : about ? "Whole video" : clock(time)) + (spot ? "  Pinned" : "");
+  const back = replying(c);
+  const moment = c ? spanOf(c) : range ? `${clock(range.from)} to ${clock(range.to)}` : clock(time);
+  const text = (back ? "Reply  " : c ? "Editing  " : "") + (check ? `${clock(spot ? spot.t : check.t)}  ${check.label}` : about ? "Whole video" : moment) + (spot ? "  Pinned" : "");
   if ($("target").textContent !== text) $("target").textContent = text;
   $("targetClear").hidden = whole && !c;
-  $("targetClear").title = c ? "Stop editing" : spot ? "Remove the pin" : "Comment on the whole video instead";
+  $("targetClear").title = back ? "Stop replying" : c ? "Stop editing" : spot ? "Remove the pin" : range ? "Clear the stretch" : "Comment on the whole video instead";
   $("targetClear").setAttribute("aria-label", $("targetClear").title);
-  const ask = spot ? "What should change here?" : !check ? "Add a comment, or click the video to pin one" : checkStatus(check) ? "Add another comment…" : "Add a comment, or press Enter if it looks good";
+  const ask = back ? (c.state === "done" ? "Still not right? Say what to change" : "Write back to your agent…") : spot || range ? "What should change here?" : !check ? "Add a comment, or click the video to pin one" : checkStatus(check) ? "Add another comment…" : "Add a comment, or press Enter if it looks good";
   if (composeText.placeholder !== ask) composeText.placeholder = ask;
   syncAdd();
 }
@@ -615,7 +674,7 @@ function pinAt(x, y) {
   activeCommentId = "";
   whole = false;
   video.pause();
-  pinnedTime = null;
+  clearAim();
   spot = { x, y, t: video.currentTime || 0 };
   renderAll();
   updateSend();
@@ -657,10 +716,12 @@ function focusBox() {
   if (!matchMedia("(pointer: coarse)").matches) composeText.focus();
 }
 
-/** Point the box at one moment and get ready to type. */
-function composeAt(t) {
+/** Point the box at one moment, or a stretch, and get ready to type. */
+function composeAt(t, stretch = null) {
   if (editing) finishEdit();
+  if (stretch) topbar.openPanel();
   spot = null;
+  range = stretch;
   pinnedTime = t;
   whole = false;
   openCheck = -1;
@@ -686,6 +747,12 @@ $("targetClear").onclick = () => {
     renderAll();
     return focusBox();
   }
+  if (range) {
+    if (composeText.value.trim()) pinnedTime = range.from;
+    range = null;
+    renderAll();
+    return focusBox();
+  }
   whole = true;
   openCheck = -1;
   renderAll();
@@ -693,13 +760,19 @@ $("targetClear").onclick = () => {
 };
 
 let saving = false;
-const syncAdd = () => renderAdd(composeAdd, { text: composeText.value, canApprove: !spot && openCheck >= 0 && !checkStatus(checks()[openCheck]), saving, editing: !!editing });
+let shipping = false; // Make changes was pressed, so nothing needs an answer first
+const draft = makeDraft(api);
+const syncAdd = () => {
+  const c = edited();
+  if (!c || replying(c)) draft.save(composeText.value, c ? { comment: c.id } : { check: checks()[openCheck]?.id, whole, t: composeTime(), spot, range });
+  renderAdd(composeAdd, { text: composeText.value, canApprove: !spot && openCheck >= 0 && !checkStatus(checks()[openCheck]), saving, editing: !!c && !replying(c), replying: replying(c) });
+};
 
 /** Enter: save what is typed, or accept the open suggestion if nothing is. */
 async function submit() {
   if (editing) {
     if (!composeText.value.trim()) return;
-    const from = openCheck;
+    const from = replying() ? -1 : openCheck; // a reply stays with its conversation
     await finishEdit();
     if (editing) return; // it did not save
     return from >= 0 ? openNext(from) : closePoint();
@@ -714,11 +787,11 @@ async function submit() {
   syncAdd();
   const at = openCheck;
   const pin = spot;
-  const saved = at >= 0 ? await postAt(pin?.t ?? checks()[at].t, feedback, checks()[at], pin) : whole ? await post({ kind: "overall", feedback }) : await postAt(composeTime(), feedback, null, pin);
+  const saved = at >= 0 ? await postAt(pin?.t ?? checks()[at].t, feedback, checks()[at], pin) : whole ? await post({ kind: "overall", feedback }) : await postAt(composeTime(), feedback, null, pin, range);
   saving = false;
   if (!saved) return syncAdd();
   composeText.value = "";
-  pinnedTime = spot = null;
+  clearAim();
   whole = false;
   if (at >= 0) openNext(at);
   else closePoint();
@@ -744,7 +817,7 @@ composeText.addEventListener("keydown", (e) => {
     }
     const had = composeText.value || spot;
     composeText.value = "";
-    pinnedTime = spot = null;
+    clearAim();
     if (had && openCheck >= 0) renderAll();
     else closePoint();
   }
@@ -792,11 +865,13 @@ function renderAgentState() {
   renderTopAgentState(agentState);
   if (page) updateSend();
   $("handoff").hidden = agentState !== "stranded";
-  if (page?.pollCommand) $("handoffCmd").textContent = page.pollCommand;
+  $("handoffCmd").textContent = agentPrompt(page?.pollCommand);
 }
 
 async function handleSend() {
+  shipping = true;
   if (composeText.value.trim()) await submit();
+  shipping = false;
   await filing;
   if (composeText.value.trim()) return renderAll(); // it did not save, and a toast says why
   const approve = !page?.unsent?.comments;
@@ -805,7 +880,7 @@ async function handleSend() {
   try {
     page = (await api(`/api/page/${pageKey}/send`, { method: "POST", body: { sessionId, note: "", approve } })).page;
     renderAll();
-    toast(approve ? "Approved" : "Feedback sent");
+    toast(approve ? "Approved" : agentState === "stranded" ? "Saved for your agent" : "Your agent is making the changes");
   } catch (err) {
     toast(err.message);
   } finally {
@@ -823,10 +898,13 @@ $("handoffCopy").onclick = async () => {
   }
 };
 
+const reviewed = () => ({ target: page.file, mode: "video", ...page.meta });
+const reopen = () => openTarget(api, reviewed());
+
 async function endReview() {
   try {
     await api(`/api/session/${sessionId}/end`, { method: "POST" });
-    showEnded("Review ended", "You can close this tab.");
+    showEnded("Review ended", "Your comments are saved.", reopen);
   } catch (err) {
     toast(err.message);
   }
@@ -888,11 +966,12 @@ const topbar = initTopbar({
     ["Slower, faster", "<", ">"],
     ["Comment here", "C"],
     ["Pin a comment to a spot", "Click"],
+    ["Comment on a stretch", "Drag the film"],
     ["Looks good, next", "↵"],
     ["Open a suggestion", "1", "–", "9"],
     ["Mute", "M"],
     ["Full screen", "F"],
-    ["Send", "⌘", "↵"],
+    ["Make changes", "⌘", "↵"],
   ],
 });
 
@@ -908,58 +987,87 @@ function renderAll() {
   renderTarget();
   renderAgentState();
   updateSend();
+  $("newCut").hidden = !page.newVersion;
+  $("newCut").textContent = "New version ready. Watch it";
 }
+
+/** Swap in the newest cut, at the same spot. */
+async function loadCut() {
+  const wasAt = video.currentTime || 0;
+  page = (await api(`/api/page/${pageKey}/load`, { method: "POST", body: { sessionId } })).page;
+  const ready = new Promise((resolve) => {
+    video.addEventListener("loadedmetadata", resolve, { once: true });
+    video.addEventListener("error", resolve, { once: true });
+  });
+  video.src = `${page.mediaUrl}?v=${page.mediaVersion}`;
+  await ready;
+  seek(wasAt);
+  renderAll();
+}
+$("newCut").onclick = () => loadCut().then(() => toast("This is the new version"), (err) => toast(err.message));
 
 async function refreshPage() {
   page = await api(`/api/page/${pageKey}?session=${encodeURIComponent(sessionId)}`);
   renderAll();
 }
 
+/** Half-typed text comes back, pointed at what it was about. */
+function pickUp({ text, about }) {
+  const a = about || {};
+  openCheck = checks().findIndex((k) => k.id === a.check);
+  whole = !!a.whole;
+  spot = a.spot || null;
+  range = a.range || null;
+  const c = allComments().find((x) => x.id === a.comment);
+  if (c) {
+    editing = activeCommentId = c.id;
+    openCheck = checks().indexOf(checkOf(c));
+  }
+  const t = Number(c ? c.t : a.t) || 0;
+  if (!whole) pinnedTime = t;
+  video.addEventListener("loadedmetadata", () => pauseAt(t), { once: true });
+  composeText.value = text;
+  renderAll();
+  focusBox();
+}
+
 async function boot() {
   const data = await api(`/api/session/${sessionId}/page`);
   pageKey = data.key;
   page = data.page;
-  offerLeftover(data.leftover, async () => {
-    page = (await api(`/api/page/${pageKey}/discard`, { method: "POST" })).page;
-    renderAll();
-  });
   video.src = `${page.mediaUrl}?v=${page.mediaVersion || Date.now()}`;
   // Ready to type before the video has loaded; the frame catches up after.
   video.addEventListener("loadedmetadata", () => openCheck >= 0 && seek(leadIn(checks()[openCheck])), { once: true });
   renderAll();
+  const held = page.draft;
   const first = nextOpen(checks(), checkStatus);
-  if (first >= 0) openPoint(first, { autoplay: false });
+  if (held) pickUp(held);
+  else if (first >= 0) openPoint(first, { autoplay: false });
   else focusBox();
 
-  const es = new EventSource(`/events/${sessionId}`);
-  es.addEventListener("agent", (ev) => {
-    try {
-      agentState = JSON.parse(ev.data).state || "idle";
-      renderAgentState();
-    } catch {}
-  });
-  es.addEventListener("sessions", () => topbar.refreshSessions());
-  es.addEventListener("refresh", () => refreshPage().catch(() => {}));
-  es.addEventListener("reload", (ev) => {
-    let version = Date.now();
-    try {
-      version = JSON.parse(ev.data).version || version;
-    } catch {}
-    const wasAt = video.currentTime || 0;
-    video.src = `${page.mediaUrl}?v=${version}`;
-    video.addEventListener(
-      "loadedmetadata",
-      () => {
-        seek(wasAt);
-        toast("Loaded the new cut");
+  draft.follow(pageKey, held);
+
+  connectEvents({
+    sessionId,
+    api,
+    target: reviewed,
+    on: {
+      agent: (data) => {
+        agentState = data.state || "idle";
+        renderAgentState();
       },
-      { once: true }
-    );
-    refreshPage().catch(() => {});
-  });
-  es.addEventListener("ended", () => {
-    es.close();
-    showEnded("Review ended", "You can close this tab.");
+      sessions: () => topbar.refreshSessions(),
+      refresh: async (data) => {
+        await refreshPage().catch(() => {});
+        if (data.reply && agentState !== "working") toast("Your agent replied");
+      },
+      // A new cut waits for a click, so it never cuts into what is playing.
+      reload: async () => {
+        await refreshPage().catch(() => {});
+        if (page.newVersion && !page.held) await loadCut();
+      },
+      ended: () => showEnded("Review ended", "Your comments are saved.", reopen),
+    },
   });
 
   window.addEventListener("pagehide", () => {
@@ -968,4 +1076,8 @@ async function boot() {
   });
 }
 
-boot().catch((err) => showEnded("Could not load review", err.message));
+boot().catch((err) => {
+  // Another window took this one's place. Its address leads to the new one.
+  if (err.message === "unknown session") location.replace(`/s/${sessionId}`);
+  else showEnded("Could not load review", err.message);
+});

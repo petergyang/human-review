@@ -94,7 +94,7 @@ test("mcp server works end-to-end over stdio JSON-RPC 2.0", async (t) => {
 
   const listed = await rpc(3, "tools/list");
   const toolNames = listed.result.tools.map((tool) => tool.name);
-  assert.deepEqual(toolNames, ["open_review", "get_review_feedback", "ack_review_feedback", "list_review_sessions"]);
+  assert.deepEqual(toolNames, ["open_review", "get_review_feedback", "reply_to_comments", "ack_review_feedback", "list_review_sessions"]);
 
   // 2. open_review without spawning a browser
   const opened = await rpc(4, "tools/call", {

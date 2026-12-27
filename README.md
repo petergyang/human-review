@@ -1,6 +1,6 @@
 # Human Review
 
-Review AI-generated **HTML/Markdown docs**, **localhost apps**, **videos**, and **images** in your browser — then send every edit and anchored comment back to your agent at once.
+Review AI-generated **HTML/Markdown docs**, **localhost apps**, **videos**, and **images** in your browser — talk each comment through with your agent, and have every change made at once.
 
 [Read the full launch post](https://creatoreconomy.so/p/use-my-human-review-skill-to-edit-html-markdown-visually)
 
@@ -55,7 +55,7 @@ Review a page running on localhost:
 /human-review (localhost URL)
 ```
 
-Review a video. Step through what your agent wants you to check, or click any moment on the timeline or any spot on the picture to comment on it:
+Review a video. Step through what your agent wants you to check, or click any moment on the timeline or any spot on the picture to comment on it. Drag across the film to comment on a stretch:
 
 ```sh
 npx -y human-review path/to/draft.mp4
@@ -80,11 +80,13 @@ Run as a local MCP server in Claude Code, Codex, Antigravity, or Cursor:
 }
 ```
 
-Human Review opens the file in your browser. Make direct edits, leave comments, and click Send. Your agent receives all your feedback in one batch, updates the source, and refreshes the page for another review.
+Human Review opens the file in your browser. Make direct edits, leave comments, and press Enter. Your agent answers under each comment with its plan or some ideas, and you can write back. Nothing changes until you click **Make changes**. Then your agent makes every change in one go and says what it did under each comment.
 
-In Claude Code, the agent waits in the background and picks up your feedback the moment you hit Send. In Codex and other agents, it waits during its turn; if the turn already ended, send a message and it picks the feedback up. Closing the tab or clicking End review releases the agent either way. Feedback you never sent is kept, and the next time you open that page you can restore or discard it.
+In Claude Code, the agent waits in the background and picks up your feedback the moment you press Enter. In Codex and other agents, it waits during its turn; if the turn already ended, send a message and it picks the feedback up. Closing the tab doesn't end the review. Open the page again and everything is where you left it, including a half-typed comment. End review in the menu releases the agent.
 
-Note: For HTML files, direct edits and resizes save automatically, so closing the tab doesn't undo them — Discard on your next open, or Revert edits during the review, puts the file back. For Markdown and localhost pages, click Send so your agent can apply them to the source.
+To open a file yourself, run `npx -y human-review` on its own. Choose a file or drag one in, and paste the prompt it shows you into your agent when you want answers.
+
+Note: For HTML files, direct edits and resizes save automatically, so closing the tab doesn't undo them. Revert edits puts the file back. For Markdown and localhost pages, click Make changes so your agent can apply them to the source.
 
 ## What this skill lets you do
 
@@ -97,15 +99,15 @@ Note: For HTML files, direct edits and resizes save automatically, so closing th
 - **Select a phrase and leave a comment** anchored to the exact text.
 - **Comment on an image, chart, or section** by clicking the element.
 - **Remove elements** without explaining the deletion in chat. Deletes and moves come with an Undo.
-- **Edit a comment** after writing it, even one already sent — a reworded comment reaches the agent with the next Send.
+- **Talk a comment through.** Ask for ideas, pick one, or say it another way, all under the comment.
 - **Command-click links** to review multiple pages without losing your feedback.
-- **Send every edit and comment at once** instead of writing a long chat message.
+- **Make every change at once** instead of writing a long chat message, and click a finished comment to see its fix.
 
 I use Human Review to edit AI-generated plans, update landing pages, review localhost apps, and remove the extra copy AI likes to add to UX.
 
 ## What’s inside
 
-- [`cli.js`](src/cli.js) contains the `human-review`, `poll`, `status`, and `setup` commands.
+- [`cli.js`](src/cli.js) contains the `human-review`, `poll`, `reply`, `status`, and `setup` commands.
 - [`server.js`](src/server.js) runs the local review session.
 - [`sdk.js`](src/sdk.js) handles editing, comments, highlights, and feedback.
 - [`chrome-client.js`](src/chrome-client.js) contains the visual review interface for docs.

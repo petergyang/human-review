@@ -297,7 +297,7 @@ body.collapsed .rail { display: none; }
 .edit-more:hover { color: var(--fg); }
 
 
-/* ------------------------------------------------------ handoff, leftover */
+/* ------------------------------------------------------ handoff */
 
 /* Shown after Send when nothing is polling, so the loop never dead-ends. */
 .handoff { margin-top: 14px; }
@@ -306,10 +306,6 @@ body.collapsed .rail { display: none; }
 .handoff-cmd { max-height: 120px; overflow: auto; padding: 10px 12px; border-radius: 8px; background: var(--wash); }
 .handoff-cmd code { font: 12px/1.5 var(--mono); letter-spacing: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .handoff .btn-ghost { margin: 6px 0 0 -10px; color: var(--accent-text); }
-
-.leftover { margin-bottom: 20px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
-.leftover p { color: var(--soft-fg); }
-.leftover-actions { display: flex; gap: 2px; margin: 4px 0 0 -10px; }
 
 /* -------------------------------------------------- toast, ended, dialog */
 
@@ -333,12 +329,29 @@ body.collapsed .rail { display: none; }
 .ended { position: fixed; inset: 0; z-index: 100; display: grid; place-content: center; gap: 6px; padding: 24px; background: var(--bg); text-align: center; }
 .ended h2 { font-size: 20px; font-weight: 600; letter-spacing: -0.02em; }
 .ended p { max-width: 46ch; color: var(--muted); }
+.ended .btn-primary { justify-self: center; margin-top: 14px; }
 
 .keys { width: min(380px, 92vw); padding: 22px 24px; border: 0; border-radius: 14px; background: var(--pop); color: var(--fg); box-shadow: var(--shadow); }
 .keys::backdrop { background: rgba(10, 10, 16, 0.45); }
 .keys dl { margin-top: 14px; display: grid; grid-template-columns: 1fr auto; gap: 9px 20px; align-items: center; }
 .keys dt { color: var(--soft-fg); }
 .keys dd { display: flex; gap: 5px; justify-content: flex-end; }
+
+/* -------------------------------------------------------- start screen */
+
+.start-main { flex: 1; min-height: 0; overflow-y: auto; width: 100%; max-width: 600px; margin: 0 auto; padding: 48px 20px; }
+.start-drop { padding: 44px 32px; border: 1.5px dashed var(--stroke); border-radius: 16px; text-align: center; }
+.start-drop.over { border-color: var(--accent); background: var(--high); }
+.start-drop h1 { margin: 0 0 6px; font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
+.start-drop .btn-primary { margin: 20px 0 0; min-height: 40px; padding: 0 20px; }
+.start-hint { max-width: 40ch; margin: 16px auto 0; color: var(--muted); font-size: 13px; }
+.start-path { display: flex; gap: 6px; margin-top: 14px; }
+.start-path input { flex: 1; min-width: 0; height: 40px; padding: 0 12px; border: 1px solid var(--stroke); border-radius: 8px; background: var(--field); color: inherit; font: inherit; }
+.start-path input:focus { border-color: var(--accent); outline: none; }
+.start-path .btn-ghost { min-height: 40px; }
+.start-status { margin-top: 12px; color: var(--soft-fg); }
+#recentBox { margin: 32px -10px 0; }
+#recentBox h2 { margin-left: 10px; font-size: 14px; }
 
 /* --------------------------------------------------------- narrow windows */
 

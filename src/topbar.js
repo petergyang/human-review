@@ -1,7 +1,7 @@
 /**
  * Shared chrome for the Docs, Video, and Photo stages: icons, theme, the
  * breadcrumb, agent status, the session switcher, and the few pieces of rail
- * UI (notes, toasts, leftovers) that the media stages have in common.
+ * UI (notes, drafts, toasts) that the media stages have in common.
  */
 
 // -------------------------------------------------------------------- icons
@@ -67,8 +67,9 @@ export function hydrateIcons(root = document) {
 
 export function makeApi(token) {
   return async (path, options = {}) => {
-    const init = { ...options, headers: { "x-human-review-token": token, ...(options.headers || {}) } };
-    if (init.body && typeof init.body !== "string") {
+    const init = { ...options, headers: { "x-human-review-token": token, "x-human-review-session": document.body.dataset.session || "", ...(options.headers || {}) } };
+    if (init.rawBody) init.body = init.rawBody; // a file, sent as it is
+    else if (init.body && typeof init.body !== "string") {
       init.headers["content-type"] = "application/json";
       init.body = JSON.stringify(init.body);
     }
@@ -102,7 +103,8 @@ export function isTyping(e) {
   return !!e.target?.closest?.("textarea, input, select, [contenteditable]") || !!document.querySelector("dialog[open]");
 }
 
-export function showEnded(title, subtitle) {
+/** The review is over. `reopen` brings it back, comments and all. */
+export function showEnded(title, subtitle, reopen) {
   const box = document.createElement("div");
   box.className = "ended";
   const h = document.createElement("h2");
@@ -110,8 +112,100 @@ export function showEnded(title, subtitle) {
   const p = document.createElement("p");
   p.textContent = subtitle;
   box.append(h, p);
+  if (reopen) {
+    const again = document.createElement("button");
+    again.type = "button";
+    again.className = "btn-primary";
+    again.textContent = "Reopen";
+    again.onclick = () => reopen().catch(() => (p.textContent = "Couldn't reopen it. Ask your agent to open this file again."));
+    box.append(again);
+  }
   document.body.replaceChildren(box);
 }
+
+// ------------------------------------------------- staying connected, drafts
+
+/** Open the page again in a new window of its own, wherever the review stands. */
+export async function openTarget(api, body) {
+  const opened = await api("/api/session", { method: "POST", body });
+  switchingSession = true;
+  location.replace(opened.path);
+}
+
+/**
+ * Live events for a media stage. A lost connection comes back by itself; when
+ * the server no longer knows this window, the same page opens in a new one.
+ */
+export function connectEvents({ sessionId, api, target, on }) {
+  let lost = false;
+  const es = new EventSource(`/events/${sessionId}`);
+  for (const [type, run] of Object.entries(on)) {
+    es.addEventListener(type, (ev) => {
+      let data = {};
+      try {
+        data = JSON.parse(ev.data);
+      } catch {}
+      if (type === "ended") es.close();
+      run(data);
+    });
+  }
+  es.onopen = () => {
+    if (lost) on.refresh?.({});
+    lost = false;
+  };
+  es.onerror = () => {
+    if (switchingSession) return;
+    lost = true;
+    renderTopAgentState("lost");
+    if (es.readyState !== EventSource.CLOSED) return;
+    const retry = () => openTarget(api, target()).catch(() => setTimeout(retry, 2000));
+    setTimeout(retry, 500);
+  };
+}
+
+/**
+ * Keeps what is typed but not sent on the server, so closing the tab loses
+ * nothing. `about` says what the text was for, to point the box there again.
+ */
+export function makeDraft(api) {
+  let key = "";
+  let saved = "";
+  let next = null;
+  let timer = 0;
+  const flush = () => {
+    clearTimeout(timer);
+    if (!next || !key) return;
+    const { body } = next;
+    next = null;
+    api(`/api/page/${key}/draft`, { method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" }, keepalive: true }).catch(() => {});
+  };
+  addEventListener("pagehide", flush);
+  return {
+    flush,
+    /** Start following a page, whose stored draft is `draft`. */
+    follow(pageKey, draft) {
+      flush();
+      key = pageKey;
+      saved = JSON.stringify({ text: draft?.text || "", about: draft?.about || null });
+    },
+    save(text, about) {
+      if (!key) return;
+      const body = text.trim() ? { text, about } : { text: "", about: null };
+      const now = JSON.stringify(body);
+      if (now === saved) return;
+      saved = now;
+      next = { body };
+      clearTimeout(timer);
+      timer = setTimeout(flush, 400);
+    },
+  };
+}
+
+/** What to paste into an agent so it joins the review. */
+export const agentPrompt = (pollCommand) =>
+  pollCommand
+    ? `I'm reviewing a file with Human Review and want you to answer my comments and make the changes. Run \`${pollCommand}\` in the background and follow the next_step in what it prints. Keep doing that until the review ends.`
+    : "";
 
 // -------------------------------------------------------------------- notes
 
@@ -139,20 +233,62 @@ export function clampNote(body) {
   return more;
 }
 
+const NOTE_STATES = {
+  sent: "Sent",
+  replying: "Agent is replying…",
+  working: "Making this change…",
+  done: "Done",
+};
+/** True when the agent has not read a comment yet, so it can still be reworded. */
+export const isUnread = (c) => !c.sent && !c.thread?.length && (!c.state || c.state === "new" || c.state === "sent");
+
+/** The conversation under a comment. Null when there is none. */
+export function buildThread(comment) {
+  if (!comment.thread?.length) return null;
+  const box = document.createElement("div");
+  box.className = "talk";
+  for (const { from, text } of comment.thread) {
+    const line = document.createElement("div");
+    line.className = `said-by ${from === "agent" ? "agent" : "you"}`;
+    const who = document.createElement("span");
+    who.className = "who";
+    who.textContent = from === "agent" ? "Agent" : "You";
+    const words = document.createElement("p");
+    words.textContent = text;
+    line.append(who, words);
+    box.append(line);
+  }
+  return box;
+}
+
+/** Where a comment stands, or what you can do next. Null when there is nothing to say. */
+export function buildState(comment) {
+  const label = NOTE_STATES[comment.state] || (comment.state === "open" && comment.thread?.length ? "Reply" : "");
+  if (!label) return null;
+  const tag = document.createElement("span");
+  tag.className = `sent-tag ${label === "Reply" ? "reply" : comment.state}`;
+  if (comment.state === "done" || comment.state === "sent") setIcon(tag, "check");
+  tag.append(label);
+  return tag;
+}
+
 /**
  * One comment in a media stage's rail: a marker (pin number or timecode), the
- * text, and a delete button. Clicking it brings the text back to the comment box.
+ * text with any replies under it, and a delete button. Clicking it points the
+ * comment box at it: to reword it, or to write back once the agent has read it.
  */
-export function buildNote({ marker, kind = "pin", text, sent = false, active = false, onEdit, onDelete }) {
+export function buildNote({ marker, kind = "pin", text, sent = false, active = false, comment = null, onEdit, onDelete }) {
+  const act = !comment || isUnread(comment) ? "edit" : "reply";
   const note = document.createElement("div");
   note.className = `note-item${active ? " active" : ""}${sent ? " sent" : ""}`;
-  note.title = "Click to edit";
+  if (comment?.state) note.classList.add(`is-${comment.state}`);
+  note.title = `Click to ${act}`;
   note.addEventListener("click", onEdit);
 
   const mark = document.createElement("button");
   mark.type = "button";
   mark.className = `note-mark ${kind}`;
-  mark.setAttribute("aria-label", `Edit comment ${marker}`);
+  mark.setAttribute("aria-label", `${act === "edit" ? "Edit" : "Reply to"} comment ${marker}`);
   if (kind === "general") setIcon(mark, "chat");
   else mark.textContent = marker;
 
@@ -174,14 +310,17 @@ export function buildNote({ marker, kind = "pin", text, sent = false, active = f
   const foot = document.createElement("div");
   foot.className = "note-foot";
   foot.append(clampNote(body));
-  if (sent) {
+  const talk = comment && buildThread(comment);
+  const state = comment && buildState(comment);
+  if (state) foot.append(state);
+  else if (sent) {
     const tag = document.createElement("span");
     tag.className = "sent-tag";
     setIcon(tag, "check");
     tag.append("Sent");
     foot.append(tag);
   }
-  note.append(mark, body, del, foot);
+  note.append(mark, body, del, ...(talk ? [talk] : []), foot);
   return note;
 }
 
@@ -196,7 +335,7 @@ export function fillBox(field, text) {
 /** Say what became of an edit when the agent already had the comment. */
 export function toastEdit(delivery) {
   if (delivery === "updated-pending") toast("Updated the feedback waiting for your agent");
-  else if (delivery === "resend") toast("The agent already has the old wording, so this goes with your next Send");
+  else if (delivery === "resend") toast("The agent already has the old wording, so this goes with the next changes");
 }
 
 /**
@@ -314,21 +453,6 @@ export function initDictation({ button, field, status, hint = () => "", onStop }
   return { stop, active: () => !!run };
 }
 
-/** Notes a previous review never sent: keep them, or start clean. */
-export function offerLeftover(leftover, onDiscard) {
-  const box = document.getElementById("leftover");
-  if (!box || !leftover || !leftover.comments) return;
-  box.hidden = false;
-  document.getElementById("leftoverText").textContent = `${leftover.comments} unsent ${leftover.comments === 1 ? "note" : "notes"} from an earlier review.`;
-  document.getElementById("leftoverKeep").onclick = () => {
-    box.hidden = true;
-  };
-  document.getElementById("leftoverDiscard").onclick = async () => {
-    await onDiscard();
-    box.hidden = true;
-  };
-}
-
 // -------------------------------------------------------------------- theme
 
 export function initTheme(defaultTheme = "dark") {
@@ -367,9 +491,11 @@ export function renderTopAgentState(state) {
   if (!pill || !dot || !text) return;
   const labels = {
     listening: "Agent listening",
-    working: "Agent working",
+    replying: "Agent replying",
+    working: "Making changes",
     queued: "Queued for agent",
     stranded: "No agent listening",
+    lost: "Reconnecting…",
   };
   pill.hidden = !labels[state];
   dot.className = `agent-dot ${state || ""}`;
@@ -603,11 +729,20 @@ export function initTopbar({ sessionId, token, mode, onSend, onEnd, shortcuts = 
     if (sessions.length < 2) {
       const hint = document.createElement("p");
       hint.className = "session-hint";
-      hint.append("Other docs, videos, and photo folders you open show up here.");
+      hint.append("Other files you open show up here.");
       menu.append(hint);
     }
     const foot = document.createElement("div");
     foot.className = "session-foot";
+    foot.append(
+      menuButton("menu-item", "Open a file…", async () => {
+        try {
+          location.assign((await api("/api/start", { method: "POST" })).path);
+        } catch (err) {
+          toast(err.message);
+        }
+      })
+    );
     if (shortcuts.length) foot.append(menuButton("menu-item", "Keyboard shortcuts", showShortcuts));
     if (onEnd) {
       foot.append(

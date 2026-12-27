@@ -14,10 +14,10 @@ export function nextOpen(checks, status, from = -1) {
 }
 
 /** The box's button: a check while an empty box means "looks good", else send. */
-export function renderAdd(button, { text, canApprove, saving, editing = false }) {
+export function renderAdd(button, { text, canApprove, saving, editing = false, replying = false }) {
   const ok = !text.trim() && canApprove;
   button.disabled = saving || (!text.trim() && !ok);
-  const label = ok ? "Looks good, go to the next one (Enter)" : editing ? "Save changes (Enter)" : "Add comment (Enter)";
+  const label = ok ? "Looks good, go to the next one (Enter)" : replying ? "Reply (Enter)" : editing ? "Save changes (Enter)" : "Add comment (Enter)";
   if (button.title === label) return;
   button.title = label;
   button.setAttribute("aria-label", label);

@@ -1,18 +1,19 @@
 ---
 name: review-docs
-description: Open an HTML file, Markdown file, or localhost page in the browser so the user can edit text directly and leave anchored comments, then send the batch back to your agent. Use when the user asks to review, edit, or comment on a doc, HTML page, Markdown file, or localhost app.
+description: Open an HTML file, Markdown file, or localhost page in the browser so the user can edit text directly and leave anchored comments, talk each one through with their agent, and have all the changes made at once. Use when the user asks to review, edit, or comment on a doc, HTML page, Markdown file, or localhost app.
 ---
 
 # review-docs
 
-Open an HTML file, Markdown file, or localhost web page in the browser using `human-review` so the user can edit text inline, rearrange blocks, paste images, and leave anchored comments — then send everything back in one structured batch.
+Open an HTML file, Markdown file, or localhost web page in the browser using `human-review` so the user can edit text inline, rearrange blocks, paste images, and leave anchored comments. You answer under each comment, then make every change at once.
 
 ## Using MCP (preferred when configured)
 
 If the `human-review` MCP server is connected, use its tools directly:
 1. `open_review({ target: "<file-or-localhost-url>", mode: "docs" })`
-2. `get_review_feedback({ target, wait_seconds: 120 })` (repeat if `status: "timeout"` until `status: "feedback"` or `status: "closed"`)
-3. Apply every edit and comment, then call `ack_review_feedback({ target })`.
+2. `get_review_feedback({ target, wait_seconds: 120 })` (repeat until `status: "closed"`)
+3. On `status: "message"`, answer with `reply_to_comments({ target, replies: [{ id, text }] })`. Edit nothing yet.
+4. On `status: "feedback"`, apply every edit and comment, call `reply_to_comments` with what you did, then `ack_review_feedback({ target })`.
 
 ## Using the CLI
 
@@ -24,11 +25,25 @@ If the `human-review` MCP server is connected, use its tools directly:
    ```sh
    npx -y human-review poll <path-or-localhost-url>
    ```
-3. Apply the batch, then acknowledge and wait for the next pass:
+3. Answer messages as they come (below). On `status: "feedback"`, apply the batch, reply to each comment, then acknowledge and wait for the next pass:
    ```sh
    npx -y human-review poll <path-or-localhost-url> --ack
    ```
    Use `npx -y human-review status <target>` to check without blocking.
+
+## Talking it through first
+
+The user's comments reach you as they write them, as `status: "message"`. **Edit nothing yet.** Answer every message, then poll again without `--ack`:
+
+```sh
+npx -y human-review reply <target> c_1 "I'll cut the pause to half a second." c_2 "Two options: 1. ... 2. ..."
+```
+
+- They ask for a change: say in a sentence or two what you will do.
+- They ask a question or want ideas: look at the exact spot, then offer two or three short numbered options.
+- `thread` holds what was said so far. Answer the last entry.
+
+`status: "feedback"` means the user pressed **Make changes**. Do what each comment's `thread` settled on, then reply under each comment with what you did, then acknowledge. Write `c_1@"a few words of the new text"` so clicking the comment jumps to the fix. Use `--open` for a comment you left alone because it still needs an answer.
 
 ## Rules
 
