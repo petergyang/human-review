@@ -2165,6 +2165,19 @@ const lockPath = () => path.join(stateDir(), "server.lock");
 let holdsLock = false;
 
 /**
+ * Ask an older server to leave after an update. Only one that answers /health
+ * with its own pid is ours to stop. Waiting polls reconnect to the new one.
+ */
+async function retire(saved) {
+  const health = await probeHealth(saved.port);
+  if (!health || health.pid !== saved.pid) return;
+  try {
+    process.kill(saved.pid, "SIGTERM");
+  } catch {}
+  for (let i = 0; i < 30 && pidAlive(saved.pid); i += 1) await sleep(100);
+}
+
+/**
  * Exactly one review server per state directory. Two CLIs racing to start
  * one would otherwise each spawn a server, and the browser tab would post
  * to one while the agent polls the other, with feedback stranded between.
@@ -2191,7 +2204,11 @@ async function claimServerSlot() {
         // stale and never got as far as announcing itself.
         await sleep(300);
         const saved = readServerRecord();
-        if (saved && saved.pid === holder) return { proceed: false };
+        if (saved && saved.pid === holder) {
+          if (!(saved.protocol < SERVER_PROTOCOL)) return { proceed: false };
+          await retire(saved);
+          continue;
+        }
         if (attempt < 2) continue;
         return { proceed: false };
       }
@@ -2205,15 +2222,8 @@ async function claimServerSlot() {
   const saved = readServerRecord();
   if (saved && saved.pid && saved.pid !== process.pid) {
     const health = await probeHealth(saved.port);
-    if (health && health.pid === saved.pid) {
-      if (saved.protocol === SERVER_PROTOCOL) return { proceed: false };
-      // An older server: it answered /health with its own pid, so this is
-      // ours to replace. Waiting polls reconnect to the new one on their own.
-      try {
-        process.kill(saved.pid, "SIGTERM");
-      } catch {}
-      for (let i = 0; i < 30 && (await probeHealth(saved.port)); i += 1) await sleep(100);
-    }
+    if (health && health.pid === saved.pid && saved.protocol === SERVER_PROTOCOL) return { proceed: false };
+    await retire(saved);
   }
   return { proceed: true };
 }

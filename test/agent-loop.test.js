@@ -201,6 +201,26 @@ test("an open-ended poll reconnects when the server is replaced underneath it", 
   }
 });
 
+test("an older server still running after an update is replaced", async () => {
+  const old = spawnServer();
+  let next = null;
+  try {
+    const running = await waitForServer(server.pid);
+    // Same process, but announced the way the previous release would have.
+    fs.writeFileSync(
+      path.join(process.env.HUMAN_REVIEW_STATE_DIR, "server.json"),
+      JSON.stringify({ ...running, protocol: SERVER_PROTOCOL - 1 })
+    );
+    next = spawnServer();
+    const record = await waitForServer(running.pid);
+    assert.equal(record.pid, next.pid);
+    assert.equal(record.protocol, SERVER_PROTOCOL);
+  } finally {
+    await stop(old);
+    if (next) await stop(next);
+  }
+});
+
 test.after(async () => {
   await stop(first);
   fs.rmSync(tmp, { recursive: true, force: true });
