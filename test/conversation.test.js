@@ -255,3 +255,18 @@ test("a new cut waits: the window keeps the old one until it asks, and a stretch
   await reply(port, token, file, [{ id: comment.id, text: "Cut it.", t: 11.5 }]);
   assert.equal((await page(port, token, opened)).comments[0].fixed_t, 11.5);
 });
+
+test("a comment on the whole page keeps its id and conversation in the batch", async (t) => {
+  const file = htmlFile("whole.html");
+  const { port, token, dispose } = await start(0);
+  t.after(() => dispose());
+  const opened = await open(port, token, file);
+  const { comment } = await ask(port, token, opened, { kind: "overall", feedback: "Title feels flat" });
+  await poll(port, token, file).promise;
+  await reply(port, token, file, [{ id: comment.id, text: "1. Bolder 2. Shorter" }]);
+  await send(port, token, opened.key, opened.sessionId);
+  const batch = await poll(port, token, file).promise;
+  assert.equal(batch.overall_note, "Title feels flat");
+  assert.equal(batch.overall_comments[0].id, comment.id);
+  assert.equal(batch.overall_comments[0].thread.at(-1).text, "1. Bolder 2. Shorter");
+});

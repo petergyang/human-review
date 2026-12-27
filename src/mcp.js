@@ -89,10 +89,9 @@ export const MCP_TOOLS = [
         replies: {
           type: "array",
           description:
-            "One entry per comment: { id, text }. Optional t: where the fix sits in the new cut of a video, in seconds. Optional quote: a few words of the new text in a doc. Clicking the comment jumps there.",
+            "One entry per comment: { id, text }. Optional t: where the fix sits in the new cut of a video, in seconds. Optional quote: a few words of the new text in a doc. Clicking the comment jumps there. Optional open: true leaves that comment open after the batch, because it still needs the user's answer.",
           items: { type: "object" },
         },
-        open: { type: "boolean", description: "Leave these comments open after the batch, because they still need the user's answer." },
       },
     },
   },
@@ -204,7 +203,7 @@ async function callTool(name, args = {}) {
     const res = await request(
       server,
       { method: "POST", path: "/api/reply", headers: { "content-type": "application/json" } },
-      { target, replies: args.replies, open: !!args.open }
+      { target, replies: args.replies }
     );
     const body = JSON.parse(res.raw || "{}");
     if (res.status !== 200) throw new Error(body.error || `HTTP ${res.status}`);

@@ -43,7 +43,7 @@ npx -y human-review reply <target> c_1 "I'll cut the pause to half a second." c_
 - They ask a question or want ideas: look at the exact spot, then offer two or three short numbered options.
 - `thread` holds what was said so far. Answer the last entry.
 
-`status: "feedback"` means the user pressed **Make changes**. Do what each comment's `thread` settled on, then reply under each comment with what you did, then acknowledge. If a spot sits at another time in the new cut, write `c_1@14.2` so clicking the comment jumps there. Use `--open` for a comment you left alone because it still needs an answer.
+`status: "feedback"` means the user pressed **Make changes**. Do what each comment's `thread` settled on, then reply under each comment with what you did, then acknowledge. If a spot sits at another time in the new cut, write `c_1@14.2` so clicking the comment jumps there. Put `--open` right after the reply to a comment you left alone because it still needs an answer.
 
 ## Batch shape
 
@@ -57,7 +57,8 @@ npx -y human-review reply <target> c_1 "I'll cut the pause to half a second." c_
     { "id": "c_1", "t": 12.4, "timecode": "0:12.40", "scene": "s2", "feedback": "Tighten the pause before this cut" },
     { "id": "c_2", "t": 18.2, "timecode": "0:18.20", "x": 0.82, "y": 0.11, "feedback": "Move this logo down a bit" }
   ],
-  "overall_note": "Music feels a touch loud in the intro"
+  "overall_note": "Music feels a touch loud in the intro",
+  "overall_comments": [{ "id": "c_3", "feedback": "Music feels a touch loud in the intro" }]
 }
 ```
 
@@ -65,7 +66,7 @@ npx -y human-review reply <target> c_1 "I'll cut the pause to half a second." c_
 
 - `t_end` appears when the comment covers a stretch, from `t` to `t_end`. "Cut this" on one means exactly those seconds.
 - `x` and `y` appear when the user clicked the picture. They mark that spot on the frame at `t`, from 0 to 1 starting at the top-left. Look at that frame before you change anything.
-- `overall_note` is about the whole video and may be dictated. Treat numbered items in it as separate notes, read past transcription slips, and match any moments it describes to the cut.
+- `overall_note` is about the whole video and may be dictated. `overall_comments` holds the same notes with ids, so you can reply to each. Treat numbered items in it as separate notes, read past transcription slips, and match any moments it describes to the cut.
 - `checks` appear to the user as **Review**, one at a time: `[{ "t": 12.4, "label": "Train crossing", "note": "Should we hold this longer?" }]`. The user presses Enter for "Looks good" or types a comment. The batch returns each with a `status`: work on `commented` points, and leave `approved` and `unreviewed` ones as they are. Do not ask about them again.
 - `approved: true` with no comments or overall note means the user clicked **Approve** — acknowledge and confirm you are done.
 - Keep the output path stable across drafts so the open tab can offer the new cut. The user keeps watching the old one until they click.

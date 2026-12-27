@@ -101,7 +101,7 @@ keeping its formatting syntax.
 
 To make clicking a comment jump to its fix, add where the fix is to the id:
 `c_1@14.2` for seconds into the new cut of a video, or
-`c_1@"a few words of the new text"` in a doc. Reply with `--open` to a comment
+`c_1@"a few words of the new text"` in a doc. Put `--open` right after the reply to a comment
 you left alone because it still needs the user's answer.
 
 Repeat 3–5 until the user says they are done.
@@ -141,7 +141,10 @@ One batch covers every page the user visited, grouped by file or localhost URL.
       ]
     }
   ],
-  "overall_note": "feedback not tied to any one page"
+  "overall_note": "feedback not tied to any one spot",
+  "overall_comments": [
+    { "id": "c_2", "file": "/Users/you/plan.html", "feedback": "the same feedback, with an id to reply to", "thread": [] }
+  ]
 }
 ```
 

@@ -24,7 +24,7 @@ const HELP = `human-review ${pkg.version}
       --timeout <secs>             Give up with {"status":"timeout"} after this long (default: keep waiting)
   human-review reply <target> <id> "<text>" [<id> "<text>" ...]
                                       Answer comments; the user sees it under each one
-      --open                       Leave the comment open after this batch, because it needs an answer
+      --open                       After a reply: leave that comment open, because it needs an answer
       <id>@<seconds>               Say where the fix is in the new cut of a video
       <id>@"new words"             Say where the fix is in a doc
   human-review status <target>        Report whether feedback is waiting, without blocking
@@ -216,21 +216,27 @@ async function statusCommand(input) {
 }
 
 async function replyCommand(args) {
-  const open = args.includes("--open");
+  // --open belongs to the comment it follows, so one call can finish some and leave others.
   const [input, ...rest] = args.filter((a) => a !== "--open");
-  if (!input || !rest.length || rest.length % 2) throw new Error('Usage: human-review reply <target> <id> "<text>" [<id> "<text>" ...] [--open]');
+  const opened = new Set();
+  let seen = 0;
+  for (const arg of args) {
+    if (arg === "--open") opened.add(Math.max(0, Math.ceil((seen - 1) / 2) - 1));
+    else seen += 1;
+  }
+  if (!input || !rest.length || rest.length % 2) throw new Error('Usage: human-review reply <target> <id> "<text>" [--open] [<id> "<text>" [--open] ...]');
   const replies = [];
   for (let i = 0; i < rest.length; i += 2) {
     // "c_1@14.2" or "c_1@new words": where the fix is.
     const [, id, , at] = /^([^@]+)(@([\s\S]+))?$/.exec(rest[i]) || [];
     const where = !at ? {} : Number.isFinite(Number(at)) ? { t: Number(at) } : { quote: at };
-    replies.push({ id: id || rest[i], text: rest[i + 1], ...where });
+    replies.push({ id: id || rest[i], text: rest[i + 1], ...where, ...(opened.has(i / 2) ? { open: true } : {}) });
   }
   const server = await ensureServer();
   const res = await request(
     server,
     { method: "POST", path: "/api/reply", headers: { "content-type": "application/json" } },
-    { target: canonicalTarget(input).value, replies, open }
+    { target: canonicalTarget(input).value, replies }
   );
   const body = JSON.parse(res.raw || "{}");
   if (res.status !== 200) throw new Error(body.error || "Could not save the reply.");

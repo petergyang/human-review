@@ -43,7 +43,7 @@ npx -y human-review reply <target> c_1 "I'll cut the pause to half a second." c_
 - They ask a question or want ideas: look at the exact spot, then offer two or three short numbered options.
 - `thread` holds what was said so far. Answer the last entry.
 
-`status: "feedback"` means the user pressed **Make changes**. Do what each comment's `thread` settled on, then reply under each comment with what you did, then acknowledge. Write `c_1@"a few words of the new text"` so clicking the comment jumps to the fix. Use `--open` for a comment you left alone because it still needs an answer.
+`status: "feedback"` means the user pressed **Make changes**. Do what each comment's `thread` settled on, then reply under each comment with what you did, then acknowledge. Write `c_1@"a few words of the new text"` so clicking the comment jumps to the fix. Put `--open` right after the reply to a comment you left alone because it still needs an answer.
 
 ## Rules
 

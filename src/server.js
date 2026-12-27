@@ -362,8 +362,9 @@ export function createServer() {
   const reportStep = (target, example) =>
     ` Then tell the user what you did about each comment, one short line each: \`${replyCommand(target)}\` ` +
     `(more <id> "<text>" pairs can follow; with MCP, reply_to_comments). ${example} ` +
+    "`overall_comments` lists what `overall_note` holds, with ids: reply to those too. " +
     "Each comment may carry a `thread`: do what it settled on, not just the first message. " +
-    "If a comment is still an open question, change nothing for it and reply with --open, so it stays open.";
+    "If a comment is still an open question, change nothing for it and put --open right after its reply, so it stays open.";
 
   function broadcastAgent(entryKey) {
     const state = agentState(entryKey);
@@ -413,6 +414,12 @@ export function createServer() {
   const isOverall = (c) => c.kind === "overall";
   const joinOverall = (comments, note) =>
     [...comments.filter(isOverall).map((c) => c.feedback), String(note || "").trim()].filter(Boolean).join("\n");
+
+  /** The same comments with their ids and conversations, so each can be answered. */
+  const overallComments = (comments, file) => {
+    const whole = comments.filter(isOverall).map((c) => ({ id: c.id, ...(file ? { file } : {}), feedback: c.feedback, ...threadOf(c) }));
+    return whole.length ? { overall_comments: whole } : {};
+  };
 
   /** Which suggestion a comment answers. Video comments may match by time alone. */
   const checkOf = (page, c) =>
@@ -740,6 +747,7 @@ export function createServer() {
           comments: mapped,
           ...(answered.length ? { checks: answered } : {}),
           overall_note: trimmedNote,
+          ...overallComments(comments),
           pages: [
             {
               kind: "video",
@@ -849,6 +857,9 @@ export function createServer() {
         edits,
       })),
       overall_note: overallNote,
+      ...(pages.some((p) => p.overall.length)
+        ? { overall_comments: pages.flatMap((p) => overallComments(p.overall, p.file).overall_comments || []) }
+        : {}),
       sent_at: new Date().toISOString(),
       next_step:
         "Apply this feedback. Each entry in `pages` names the reviewed file or localhost URL. Items under `edits` are " +
@@ -1398,7 +1409,7 @@ export function createServer() {
           const comment = store.addMessage(found.key, found.comment.id, "agent", text);
           if (reply.t !== undefined && Number(reply.t) >= 0) comment.fixed_t = Number(Number(reply.t).toFixed(3));
           if (reply.quote) comment.fixed_quote = String(reply.quote);
-          if (body.open) comment.keepOpen = true;
+          if (body.open || reply.open) comment.keepOpen = true;
           entries.add(comment.entry || found.key);
           saved += 1;
         }
@@ -1719,7 +1730,7 @@ export function createServer() {
             for (const page of record.batch.pages || []) {
               for (const comment of page.comments || []) if (comment.id === tail) comment.feedback = feedback;
             }
-            for (const comment of record.batch.comments || []) {
+            for (const comment of [...(record.batch.comments || []), ...(record.batch.overall_comments || [])]) {
               if (comment.id === tail) comment.feedback = feedback;
             }
             store.setBatch(entryKey, record);
