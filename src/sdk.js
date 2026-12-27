@@ -409,8 +409,14 @@ const pinnedLabels = new WeakMap();
  * two different blocks the same label within one review.
  */
 const bootChildren = new WeakMap();
+/** Every element present at load. A block outside it was created by the user (Enter in a list or paragraph). */
+const bootElements = new WeakSet();
+/** Blocks the user created. They report as `inserted`, never under a sibling's positional label. */
+const insertedBlocks = new WeakSet();
+let insertedCount = 0;
 function snapshotOrder() {
   for (const el of [document.body, ...document.body.querySelectorAll("*")]) {
+    bootElements.add(el);
     if (el.children.length > 1 && !isOurs(el)) bootChildren.set(el, [...el.children]);
   }
 }
@@ -437,6 +443,16 @@ function targetFor(node) {
     // A heading names itself; the heading before it would mislabel the edit.
     const heading = /^h[1-6]$/i.test(block.tagName) ? "" : precedingHeading(block);
     const tag = block.tagName.toLowerCase();
+    if (userEdited && !bootElements.has(block)) {
+      // A block the user just created (Enter splits a list item or paragraph).
+      // Numbering it by live position would hand it a sibling's label, and its
+      // row would overwrite that sibling's edit. Give it its own name instead.
+      insertedCount += 1;
+      insertedBlocks.add(block);
+      const name = `new ${tag} ${insertedCount}`;
+      pinnedLabels.set(block, heading ? `${clip(heading, 26)} · ${name}` : name);
+      return { el: block, label: pinnedLabels.get(block), authored: false };
+    }
     // Siblings of the same tag would otherwise share a label and collapse into
     // one edit row, so number them — by their order at load, not right now.
     const parent = block.parentElement;
@@ -616,6 +632,12 @@ function flushEdits() {
 
 function queueEdit(payload) {
   const key = `${payload.label}\u0000${payload.kind}`;
+  // Enter at the start of a block touches it without changing it. A row whose
+  // text and markup both match the original says nothing; don't send it.
+  if (payload.kind === "edited" && payload.before !== undefined && payload.before === payload.after && payload.before_html === payload.after_html && !payload.staged_assets) {
+    editQueue.delete(key);
+    return;
+  }
   const queued = editQueue.get(key);
   if (queued && (queued.staged_assets || payload.staged_assets)) {
     const assets = [...(queued.staged_assets || []), ...(payload.staged_assets || [])];
@@ -670,7 +692,8 @@ function openElementCompose(container) {
   post("eh:compose", {
     kind: "element",
     quote: container.label,
-    anchor: { selector: cssPath(container.el), label: container.label },
+    // What the reviewer sees: the block's own first words, not "p 3".
+    anchor: { selector: cssPath(container.el), label: container.label, text: container.authored ? container.label : clip(container.el.textContent || container.el.alt, 60) },
   });
 }
 
@@ -762,11 +785,11 @@ function boot() {
   const style = document.createElement("style");
   style.setAttribute("data-eh-sdk", "");
   style.textContent = `
-    mark[${MARK_ATTR}] { background: rgba(245,196,0,.32); border-radius: 2px; color: inherit; cursor: pointer; }
-    mark[${MARK_ATTR}]:hover { background: rgba(243,176,0,.5); }
-    mark[${MARK_ATTR}].eh-active { background: rgba(255,180,0,.55); }
+    mark[${MARK_ATTR}] { background: rgba(150,140,255,.34); border-radius: 2px; color: inherit; cursor: pointer; }
+    mark[${MARK_ATTR}]:hover { background: rgba(150,140,255,.5); }
+    mark[${MARK_ATTR}].eh-active { background: rgba(150,140,255,.62); }
     body[contenteditable]:focus { outline: none; }
-    ::selection { background: rgba(245,196,0,.42); }
+    ::selection { background: rgba(150,140,255,.42); }
   `;
   document.head.appendChild(style);
 
@@ -1027,7 +1050,12 @@ function boot() {
     // The input event fired inside execCommand, before this ran, and the
     // fresh element named itself ("li 3", no `before`). Retract that row.
     const stale = pinnedLabels.get(created);
-    if (stale && stale !== source.label) editQueue.delete(`${stale}\u0000edited`);
+    if (stale && stale !== source.label) {
+      editQueue.delete(`${stale}\u0000edited`);
+      editQueue.delete(`${stale}\u0000inserted`);
+    }
+    // It replaces the paragraph, so it is that paragraph edited, not a new block.
+    insertedBlocks.delete(created);
     pinnedLabels.set(created, source.label);
     if (!originalText.has(created) && originalText.has(source.el)) {
       originalText.set(created, originalText.get(source.el));
@@ -1084,6 +1112,10 @@ function boot() {
   const emitBlockEdit = (blockEl, fallbackLabel, extra = {}) => {
     const connected = blockEl.isConnected;
     const target = connected ? targetFor(blockEl) : null;
+    if (target && insertedBlocks.has(target.el)) {
+      queueEdit({ ...insertedRow(target), ...extra });
+      return;
+    }
     queueEdit({
       label: (target && target.label) || fallbackLabel || "Document body",
       kind: "edited",
@@ -1093,6 +1125,26 @@ function boot() {
       after_html: connected ? blockHtml(blockEl) : "",
       ...extra,
     });
+  };
+
+  /**
+   * A block the user created has no `before`. It reports where it now sits,
+   * by the text of its neighbors, so the agent can add it to the source in
+   * the right spot without disturbing the siblings around it.
+   */
+  const insertedRow = (target) => {
+    const prev = target.el.previousElementSibling;
+    const next = target.el.nextElementSibling;
+    return {
+      label: target.label,
+      kind: "inserted",
+      before: "",
+      after: target.el.textContent,
+      before_html: "",
+      after_html: blockHtml(target.el),
+      inserted_after: prev ? clip(prev.textContent, 90) : "",
+      inserted_before: next ? clip(next.textContent, 90) : "",
+    };
   };
 
   let typingUntil = 0;
@@ -1660,6 +1712,7 @@ function boot() {
       affected = null;
       for (const block of blocks) {
         if (block.el.isConnected) emitBlockEdit(block.el, block.label);
+        else if (insertedBlocks.has(block.el)) editQueue.delete(`${block.label}\u0000inserted`);
         else queueEdit({ label: block.label, kind: "deleted", before: originalText.get(block.el), after: "", before_html: originalHtml.get(block.el), after_html: "" });
       }
       scheduleSave();
@@ -1668,15 +1721,26 @@ function boot() {
     const sel = document.getSelection();
     const node = sel && sel.anchorNode ? sel.anchorNode : event.target;
     const target = targetFor(node);
+    // No block with text under the caret (a fresh, still-empty line): there is
+    // nothing to report yet. The file itself still saves.
+    if (!target) {
+      scheduleSave();
+      return;
+    }
+    if (insertedBlocks.has(target.el)) {
+      queueEdit(insertedRow(target));
+      scheduleSave();
+      return;
+    }
     // Text alone loses formatting-only edits (bold, italic, underline change
     // markup, not textContent), so the block's cleaned HTML travels too.
     queueEdit({
-      label: target ? target.label : "Document body",
+      label: target.label,
       kind: "edited",
-      before: target ? originalText.get(target.el) : undefined,
-      after: target ? target.el.textContent : undefined,
-      before_html: target ? originalHtml.get(target.el) : undefined,
-      after_html: target ? blockHtml(target.el) : undefined,
+      before: originalText.get(target.el),
+      after: target.el.textContent,
+      before_html: originalHtml.get(target.el),
+      after_html: blockHtml(target.el),
     });
     scheduleSave();
   });

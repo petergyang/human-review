@@ -1,12 +1,18 @@
 ---
 name: human-review
-description: Open an HTML file, Markdown file, or localhost page in the browser so the user can edit text directly and leave comments on specific parts, then send all edits and comments back to you. Use after writing or updating something the user will read — specs, plans, reports, newsletter drafts, landing pages, slide decks, and locally running web pages.
+description: Open an HTML/Markdown file, localhost page, video (.mp4/.mov/.webm), or image in the browser so the user can edit and leave anchored feedback, then send the whole batch back to you. Use when the user asks to review, edit, or comment on a file, page, video, or image in the browser.
 ---
 
 # human-review
 
-The user reviews your HTML, Markdown, or localhost page in a real browser: they fix small things
-by typing, select anything to comment on it, and send you the whole batch at once.
+The user reviews your HTML, Markdown, localhost page, video, or image in a real browser,
+then sends you the whole batch at once. Stage detection is automatic:
+- **Docs stage:** `.html`, `.md`, or `http://localhost:...` (inline edits, block moves/deletes, anchored comments)
+- **Video stage:** `.mp4`, `.mov`, `.webm`, `.m4v` (frame-accurate scrub bar, scene bands, spots to check, timestamped notes)
+- **Photo stage:** `.png`, `.jpg`, `.webp`, `.gif`, `.avif` or a folder of images (comments pinned to a spot, and picks between options)
+
+If the `human-review` MCP server is connected, you can use `open_review`, `get_review_feedback`,
+`ack_review_feedback`, and `list_review_sessions` directly instead of shell polling.
 
 Markdown files open rendered. Their quotes and edits reference the rendered text,
 and the file itself is never touched — apply every change to the Markdown source,
@@ -125,18 +131,22 @@ One batch covers every page the user visited, grouped by file or localhost URL.
   or their fix disappears on the next build.
 - **`edits_saved: true` means those edits are already in the file on disk.**
   Plain HTML files autosave as the user types, so your copy of the file is
-  stale. Re-read the file before touching it and make targeted changes only;
-  never regenerate it from what you wrote earlier, or their work disappears.
-  `edits_saved: false` (Markdown, localhost pages, self-rendering HTML) means the
-  edits exist only in this batch — apply them to the source yourself.
+  stale. Those rows need no action: do not re-apply them. Re-read the file
+  before touching it, work on the comments, and leave every edited block
+  exactly as it is on disk; never regenerate it from what you wrote earlier,
+  or their work disappears. `edits_saved: false` (Markdown, localhost pages,
+  self-rendering HTML) means the edits exist only in this batch: apply them
+  to the source yourself.
 - An edit with `kind: "deleted"` means the user removed that whole block:
   delete it from the source too, without asking why.
 - An edit marked `truncated: true` had its text cut at 200k characters; read
   the block from the page itself rather than from `after_html`.
-- When `before_html`/`after_html` are present, the user changed formatting, not
-  just words — bold, italic, underline, links. Use the HTML version to carry the
-  formatting into the source, translated to its syntax (e.g. `<strong>` → `**`
-  in Markdown/MDX).
+- When `before_html`/`after_html` are present, the user changed formatting
+  (bold, italic, underline, links) as well as or instead of words. Use the
+  HTML version to carry the formatting into the source, translated to its
+  syntax (for example, `<strong>` to `**` in Markdown/MDX).
+  `formatting_only: true` means the words did not change: apply `after_html`
+  and never write `after` back as plain text, or you strip the formatting.
 - A page with `kind: "url"` was edited directly in the review UI. Its `file`
   and `url` fields name the localhost route, not a writable file. Find the
   matching project source (such as MDX, TSX, or a template), apply every edit
@@ -156,6 +166,11 @@ One batch covers every page the user visited, grouped by file or localhost URL.
   block whose text starts with `moved_before` (both are clipped to 90
   characters and may end in `…`). An empty `moved_after` means it is now the
   first block in its container.
+- An edit with `kind: "inserted"` is a new block the user added, for example
+  a bullet typed after pressing Enter. Add `after` (or `after_html`) to the
+  source as its own block, right after the block whose text starts with
+  `inserted_after` and right before the one starting with `inserted_before`.
+  Leave its neighbors as they are; they get their own rows if they changed.
 - Find each comment by its `quote`. It is the **rendered** text the user
   selected, so in Markdown or templated HTML it may span formatting syntax or
   tags; `anchor.prefix` and `anchor.suffix` give the surrounding text to

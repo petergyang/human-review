@@ -7,11 +7,13 @@ import { atomicWrite, Store, resolveAsset } from "./state.js";
 import { injectSdk, stripSdk } from "./html-transform.js";
 import { isMarkdown, renderMarkdownPage } from "./markdown.js";
 import { canonicalTarget, ensureStateDir, localUrl, SERVER_PROTOCOL, serverPath, stateDir, targetKey } from "./paths.js";
+import { detectMode, formatTimecode, listPhotoItems, MEDIA_MIME, normalizeCrop, normalizeMediaMeta, resolvePhotoAsset, serveRangeFile } from "./media.js";
 import { invocation, shellQuote } from "./setup.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
 const MIME = {
+  ...MEDIA_MIME,
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
   ".mjs": "text/javascript; charset=utf-8",
@@ -228,6 +230,10 @@ export function createServer() {
     for (const session of sessionsForEntry(entryKey)) emit(session, "agent", { state });
   }
 
+  function broadcastSessions() {
+    for (const session of sessions.values()) emit(session, "sessions", {});
+  }
+
   /**
    * What a page's feedback the agent already has, or that is waiting for it:
    * every comment id and edit timestamp covered by a batch that is sent and
@@ -248,6 +254,48 @@ export function createServer() {
   }
 
   const isSentEdit = (edit, coverage) => (edit.updatedAt || edit.at || 0) < coverage.sentAt;
+  const hasUnsentTriage = (page, coverage) => {
+    if (!page || page.mode !== "photo") return false;
+    const updated = page.triageUpdatedAt || 0;
+    if (!updated) return false;
+    if (updated < (page.triageAckedAt || 0)) return false;
+    if (updated < coverage.sentAt) return false;
+    return true;
+  };
+
+  /** Did the reviewer accept a suggestion since the last batch went out? */
+  const hasUnsentChecks = (page, since = 0) => {
+    const updated = page?.checksUpdatedAt || 0;
+    return !!updated && updated >= (page.checksAckedAt || 0) && updated >= since;
+  };
+
+  /** Feedback on the whole target travels as the batch's overall note. */
+  const isOverall = (c) => c.kind === "overall";
+  const joinOverall = (comments, note) =>
+    [...comments.filter(isOverall).map((c) => c.feedback), String(note || "").trim()].filter(Boolean).join("\n");
+
+  /** Which suggestion a comment answers. Video comments may match by time alone. */
+  const checkOf = (page, c) =>
+    (page.meta?.checks || []).find((k) =>
+      c.check ? c.check === k.id : page.mode === "video" && !isOverall(c) && Math.abs((Number(c.t) || 0) - k.t) < 0.06
+    );
+
+  /** Every suggestion with the reviewer's answer. */
+  function answeredChecks(page) {
+    const commented = new Set(page.comments.map((c) => checkOf(page, c)?.id).filter(Boolean));
+    const triage = page.triage || {};
+    return (page.meta?.checks || []).map(({ note, ...check }) => {
+      const status = commented.has(check.id) ? "commented" : page.checkMarks?.[check.id] ? "approved" : "unreviewed";
+      const choices = [...(check.keep || []), ...(check.remove || [])];
+      // The reviewer may have picked different photos than the agent did.
+      const picked =
+        status !== "unreviewed" && choices.some((f) => triage[f])
+          ? { keep: choices.filter((f) => triage[f] === "keep"), remove: choices.filter((f) => triage[f] === "reject") }
+          : {};
+      const crop = status !== "unreviewed" && page.checkCrops?.[check.id];
+      return { ...check, ...picked, ...(crop ? { crop } : {}), status };
+    });
+  }
 
   /** Unsent feedback on every page reachable from this entry target. */
   function unsentCounts(entryKey) {
@@ -258,14 +306,20 @@ export function createServer() {
     }
     let comments = 0;
     let edits = 0;
+    let triage = 0;
+    let isPhoto = false;
     for (const k of keys) {
       const page = store.page(k);
       if (!page) continue;
       const coverage = coverageFor(k);
       comments += page.comments.filter((c) => !coverage.ids.has(c.id)).length;
       edits += page.edits.filter((e) => !isSentEdit(e, coverage)).length;
+      if (page.mode === "photo") {
+        isPhoto = true;
+        if (hasUnsentTriage(page, coverage)) triage += Object.keys(page.triage || {}).length;
+      }
     }
-    return { comments, edits };
+    return isPhoto ? { comments, edits, triage } : { comments, edits };
   }
 
   const CLOSE_REASONS = {
@@ -307,6 +361,15 @@ export function createServer() {
     if (watched.has(key)) return;
     const page = store.page(key);
     if (!page || page.kind === "url") return;
+    if (page.mode === "video") {
+      watched.set(key, { file: page.file });
+      fs.watchFile(page.file, { interval: WATCH_INTERVAL_MS }, (curr, prev) => {
+        if (!curr.mtimeMs || curr.mtimeMs === prev.mtimeMs) return;
+        for (const session of sessionsForKey(key)) emit(session, "reload", { key, version: curr.mtimeMs });
+      });
+      return;
+    }
+    if (page.mode === "photo") return;
     watched.set(key, { file: page.file });
 
     fs.watchFile(page.file, { interval: WATCH_INTERVAL_MS }, () => {
@@ -379,9 +442,11 @@ export function createServer() {
       const covered = already.filter((entry) => entry.key === key);
       const coveredIds = new Set(covered.flatMap((entry) => entry.ids));
       const coveredUntil = covered.reduce((max, entry) => Math.max(max, entry.sentAt || 0), 0);
-      const comments = page.comments.filter((c) => !coveredIds.has(c.id));
+      const fresh = page.comments.filter((c) => !coveredIds.has(c.id));
+      const overall = fresh.filter(isOverall);
+      const comments = fresh.filter((c) => !isOverall(c));
       const edits = page.edits.filter((e) => (e.updatedAt || e.at || 0) >= coveredUntil);
-      if (!comments.length && !edits.length) continue;
+      if (!fresh.length && !edits.length) continue;
       const markdown = page.kind !== "url" && isMarkdown(page.file);
       out.push({
         key,
@@ -389,6 +454,7 @@ export function createServer() {
         file: page.kind === "url" ? page.url : page.file,
         url: page.kind === "url" ? page.url : undefined,
         markdown,
+        overall,
         // Direct edits to a plain HTML file are autosaved into it as they
         // happen; everywhere else they exist only in this batch.
         edits_saved: page.kind !== "url" && !markdown && !page.dynamic,
@@ -407,6 +473,7 @@ export function createServer() {
           ...(e.before_html !== undefined && e.before_html !== e.before ? { before_html: e.before_html } : {}),
           ...(e.after_html !== undefined && e.after_html !== e.after ? { after_html: e.after_html } : {}),
           ...(e.kind === "moved" ? { moved_after: e.moved_after || "", moved_before: e.moved_before || "" } : {}),
+          ...(e.kind === "inserted" ? { inserted_after: e.inserted_after || "", inserted_before: e.inserted_before || "" } : {}),
           ...(Array.isArray(e.staged_assets) && e.staged_assets.length ? { staged_assets: e.staged_assets } : {}),
           ...(e.truncated ? { truncated: true } : {}),
         })),
@@ -434,7 +501,7 @@ export function createServer() {
     return out;
   }
 
-  function sendBatch(sessionId, note) {
+  function sendBatch(sessionId, note, { approve = false } = {}) {
     const session = sessions.get(sessionId);
     if (!session) return { error: "unknown session" };
 
@@ -444,8 +511,144 @@ export function createServer() {
     const previous = batches.get(session.entryKey);
     const inFlight = previous && previous.delivered ? previous : null;
     const already = inFlight ? [...(inFlight.priorCleanup || []), ...inFlight.cleanup] : previous ? previous.priorCleanup || [] : [];
+    const entryPage = store.page(session.entryKey);
+    const mode = entryPage?.mode || "docs";
+
+    if (mode === "video" || mode === "photo") {
+      const covered = already.filter((entry) => entry.key === entryPage.key);
+      const coveredIds = new Set(covered.flatMap((entry) => entry.ids));
+      const coveredUntil = covered.reduce((max, entry) => Math.max(max, entry.sentAt || 0), 0);
+      const comments = entryPage.comments.filter((c) => !coveredIds.has(c.id));
+      const triageDirty =
+        mode === "photo" &&
+        !!entryPage.triageUpdatedAt &&
+        entryPage.triageUpdatedAt >= (entryPage.triageAckedAt || 0) &&
+        entryPage.triageUpdatedAt >= coveredUntil;
+      const checksDirty = hasUnsentChecks(entryPage, coveredUntil);
+      const trimmedNote = joinOverall(comments, note);
+      const answered = answeredChecks(entryPage);
+      if (!comments.length && !trimmedNote && !triageDirty && !checksDirty && !approve) {
+        return { error: inFlight ? "nothing new since the batch the agent is working on" : "nothing to send" };
+      }
+
+      const sentAt = Date.now();
+      let batch;
+      if (mode === "video") {
+        const mapped = comments
+          .filter((c) => !isOverall(c))
+          .sort((a, b) => (Number(a.t) || 0) - (Number(b.t) || 0))
+          .map((c) => ({
+            id: c.id,
+            t: Number(c.t) || 0,
+            timecode: c.timecode || formatTimecode(c.t),
+            ...(c.scene ? { scene: c.scene } : {}),
+            ...(typeof c.x === "number" && typeof c.y === "number" ? { x: c.x, y: c.y } : {}),
+            ...(checkOf(entryPage, c) ? { suggestion: checkOf(entryPage, c).label } : {}),
+            feedback: c.feedback,
+          }));
+        const approved = !!approve && mapped.length === 0 && !trimmedNote;
+        batch = {
+          status: "feedback",
+          mode: "video",
+          target: entryPage.file,
+          approved,
+          comments: mapped,
+          ...(answered.length ? { checks: answered } : {}),
+          overall_note: trimmedNote,
+          pages: [
+            {
+              kind: "video",
+              file: entryPage.file,
+              edits_saved: false,
+              comments: mapped,
+              edits: [],
+            },
+          ],
+          sent_at: new Date(sentAt).toISOString(),
+          next_step: approved
+            ? "The reviewer approved this video cut with no notes. Acknowledge this batch and confirm you are done."
+            : "Apply these timestamped video notes to the edit or project (in `checks`, only `commented` points need work; `x` and `y` mark the spot on the frame at `t`, as 0..1 from the top-left), render the next draft to the same path if applicable, then acknowledge this batch (`--ack` or `ack_review_feedback`) and wait for the next pass.",
+        };
+      } else {
+        const items = listPhotoItems(entryPage.file);
+        const triageMap = entryPage.triage || {};
+        const keep = [];
+        const reject = [];
+        const unmarked = [];
+        for (const item of items) {
+          const decision = triageMap[item.name];
+          if (decision === "keep") keep.push(item.name);
+          else if (decision === "reject") reject.push(item.name);
+          else unmarked.push(item.name);
+        }
+        const mapped = comments.filter((c) => !isOverall(c)).map((c) => ({
+          id: c.id,
+          file: c.file || path.basename(entryPage.file),
+          ...(typeof c.x === "number" && typeof c.y === "number" ? { x: c.x, y: c.y } : {}),
+          ...(typeof c.t === "number" ? { t: c.t, timecode: c.timecode || formatTimecode(c.t) } : {}),
+          ...(checkOf(entryPage, c) ? { suggestion: checkOf(entryPage, c).label } : {}),
+          feedback: c.feedback,
+        }));
+        const approved = !!approve && mapped.length === 0 && !trimmedNote && keep.length === 0 && reject.length === 0 && !answered.length;
+        batch = {
+          status: "feedback",
+          mode: "photo",
+          target: entryPage.file,
+          approved,
+          summary: {
+            total: items.length,
+            keep: keep.length,
+            reject: reject.length,
+            unmarked: unmarked.length,
+          },
+          triage: { keep, reject, unmarked },
+          comments: mapped,
+          ...(answered.length ? { checks: answered } : {}),
+          overall_note: trimmedNote,
+          pages: [
+            {
+              kind: "photo",
+              file: entryPage.file,
+              edits_saved: false,
+              comments: mapped,
+              edits: [],
+            },
+          ],
+          sent_at: new Date(sentAt).toISOString(),
+          next_step: approved
+            ? "The reviewer approved the photo set with no changes. Acknowledge this batch and confirm you are done."
+            : (answered.length
+                ? "Carry out each entry in `checks` whose status is `approved`, change the `commented` ones as the matching comment says, and leave `unreviewed` ones alone. Move removed photos to the Trash, never delete them for good. "
+                : "") +
+              "Act on the reviewer's keep/reject selections and (x, y) pinned comments (coordinates are normalized 0..1 from top-left). When finished, acknowledge this batch (`--ack` or `ack_review_feedback`).",
+        };
+      }
+
+      const record = {
+        batch,
+        delivered: false,
+        priorCleanup: already.length ? already : null,
+        cleanup: [
+          {
+            key: entryPage.key,
+            ids: comments.map((c) => c.id),
+            staged: [],
+            sentAt,
+            // Photos: a suggestion is finished once acted on. Video points stay for the next cut.
+            ...(mode === "photo" ? { checks: answered.filter((c) => c.status !== "unreviewed").map((c) => c.id) } : {}),
+          },
+        ],
+      };
+      batches.set(session.entryKey, record);
+      record.delivered = deliver(session.entryKey, batch);
+      store.setBatch(session.entryKey, record);
+      broadcastAgent(session.entryKey);
+      return { ok: true };
+    }
+
     const pages = collectPages(session, already);
-    if (!pages.length && !note) return { error: inFlight ? "nothing new since the batch the agent is working on" : "nothing to send" };
+    const overallNote = joinOverall(pages.flatMap((p) => p.overall), note);
+    if (!pages.length && !overallNote) return { error: inFlight ? "nothing new since the batch the agent is working on" : "nothing to send" };
 
     const hasMarkdown = pages.some((p) => p.markdown);
     const hasUrl = pages.some((p) => p.kind === "url");
@@ -453,7 +656,7 @@ export function createServer() {
     const hasTruncated = pages.some((p) => p.edits.some((e) => e.truncated));
     const batch = {
       status: "feedback",
-      pages: pages.map(({ kind, file, url, markdown, edits_saved, comments, edits }) => ({
+      pages: pages.filter((p) => p.comments.length || p.edits.length).map(({ kind, file, url, markdown, edits_saved, comments, edits }) => ({
         kind,
         file,
         ...(url ? { url } : {}),
@@ -462,7 +665,7 @@ export function createServer() {
         comments,
         edits,
       })),
-      overall_note: note || "",
+      overall_note: overallNote,
       sent_at: new Date().toISOString(),
       next_step:
         "Apply this feedback. Each entry in `pages` names the reviewed file or localhost URL. Items under `edits` are " +
@@ -496,7 +699,7 @@ export function createServer() {
       priorCleanup: already.length ? already : null,
       cleanup: pages.map((p) => ({
         key: p.key,
-        ids: p.comments.map((c) => c.id),
+        ids: [...p.comments, ...p.overall].map((c) => c.id),
         staged: p.edits.flatMap((edit) => (edit.staged_assets || []).map((asset) => asset.path)),
         sentAt: Date.now(),
       })),
@@ -520,7 +723,7 @@ export function createServer() {
         fs.rmdirSync(path.dirname(resolved));
       } catch {}
     }
-    for (const { key, ids, sentAt } of cleanup) store.clearSent(key, ids, sentAt);
+    for (const { key, ids, sentAt, checks } of cleanup) store.clearSent(key, ids, sentAt, checks);
     for (const session of sessionsForEntry(entryKey)) emit(session, "refresh", {});
     // File targets reload through fs.watch. URL targets have no source file to
     // watch, so acknowledgement is the signal to fetch the rebuilt route.
@@ -568,6 +771,7 @@ export function createServer() {
     }
     session.clients.clear();
     // Another window on the same target keeps its agent connection alive.
+    broadcastSessions();
     if (sessionsForEntry(session.entryKey).length > 0) return;
     // A batch the user sent must reach the agent before the close does; the
     // poll route returns it first, and the closed answer follows on the next poll.
@@ -668,29 +872,64 @@ export function createServer() {
     const currentTarget = page.kind === "url" ? page.url : page.file;
     const pollTarget = entry ? (entry.kind === "url" ? entry.url : entry.file) : currentTarget;
     const coverage = coverageFor(key);
-    return {
+    const mode = page.mode || "docs";
+    const base = {
       key: page.key,
-      kind: page.kind === "url" ? "url" : "file",
+      kind: page.kind === "url" ? "url" : page.mode === "video" || page.mode === "photo" ? page.mode : "file",
+      mode,
       file: currentTarget,
       ...(page.kind === "url" ? { url: page.url } : {}),
       filename: page.kind === "url" ? new URL(page.url).pathname || page.url : path.basename(page.file),
-      markdown: page.kind !== "url" && isMarkdown(page.file),
-      feedbackOnly: page.kind === "url",
+      markdown: mode === "docs" && page.kind !== "url" && isMarkdown(page.file),
+      feedbackOnly: page.kind === "url" || mode !== "docs",
       comments: page.comments.map((c) => ({ ...c, sent: coverage.ids.has(c.id) })),
       edits: page.edits.map((e) => ({ ...e, sent: isSentEdit(e, coverage) })),
       unsent: {
         comments: page.comments.filter((c) => !coverage.ids.has(c.id)).length,
         edits: page.edits.filter((e) => !isSentEdit(e, coverage)).length,
       },
-      canRevert: page.kind !== "url" && typeof page.pristine === "string" && page.pristine.length > 0,
+      canRevert: mode === "docs" && page.kind !== "url" && typeof page.pristine === "string" && page.pristine.length > 0,
       pollCommand: `${cliInvocation} poll ${shellQuote(pollTarget)}`,
     };
+    if (mode === "video") {
+      let version = 0;
+      try {
+        version = Math.round(fs.statSync(page.file).mtimeMs);
+      } catch {}
+      base.checkMarks = page.checkMarks || {};
+      base.mediaUrl = `/media/${viewToken}/${page.key}`;
+      base.mediaVersion = version;
+      base.folder = path.basename(path.dirname(page.file));
+      base.meta = page.meta || {};
+    } else if (mode === "photo") {
+      let isDir = false;
+      try {
+        isDir = fs.statSync(page.file).isDirectory();
+      } catch {}
+      base.mediaBase = `/media/${viewToken}/${page.key}`;
+      base.items = listPhotoItems(page.file);
+      base.isDirectory = isDir;
+      base.folder = isDir ? path.basename(page.file) : path.basename(path.dirname(page.file));
+      base.triage = page.triage || {};
+      base.checkMarks = page.checkMarks || {};
+      base.checkCrops = page.checkCrops || {};
+      base.checksUnsent = hasUnsentChecks(page, coverage.sentAt);
+      base.triageUnsent = hasUnsentTriage(page, coverage);
+      base.meta = page.meta || {};
+    }
+    return base;
   }
 
   const STATIC = {
     "/chrome.css": ["chrome.css", null],
+    "/stages.css": ["stages.css", null],
+    "/topbar.js": ["topbar.js", CORS],
+    "/spoken.js": ["spoken.js", CORS],
+    "/suggestions.js": ["suggestions.js", CORS],
     "/chrome.js": ["chrome-client.js", CORS],
     "/chrome-session.js": ["chrome-session.js", CORS],
+    "/video-stage.js": ["video-stage.js", CORS],
+    "/photo-stage.js": ["photo-stage.js", CORS],
     "/sdk.js": ["sdk.js", CORS],
     "/editing.js": ["editing.js", CORS],
     "/anchor-text.js": ["anchor-text.js", CORS],
@@ -755,7 +994,12 @@ export function createServer() {
 
       // Our own callers always send the token; an app under review never
       // does. Anything else it asks for is its own, and goes to the app.
-      const ours = STATIC[route] || route.startsWith("/artifact/") || route.startsWith("/s/") || route.startsWith("/events/");
+      const ours =
+        STATIC[route] ||
+        route.startsWith("/artifact/") ||
+        route.startsWith("/media/") ||
+        route.startsWith("/s/") ||
+        route.startsWith("/events/");
       if (!ours && !req.headers["x-human-review-token"]) {
         const appPage = appPageFor(req);
         if (appPage) return proxyToApp(req, res, new URL(`${route}${url.search}`, appPage.url));
@@ -775,17 +1019,33 @@ export function createServer() {
       // --- static chrome assets
       if (STATIC[route]) return serveFile(res, path.join(here, STATIC[route][0]), STATIC[route][1] || undefined);
 
-      // --- open a browser session for a file or localhost URL
+      // --- open a browser session for a file, media folder, or localhost URL
       if (route === "/api/session" && req.method === "POST") {
         const body = await readBody(req);
         const target = canonicalTarget(body.target || body.file || "");
+        if (target.kind === "file" && !fs.existsSync(target.value)) {
+          return json(res, 404, { error: `File not found: ${target.value}` });
+        }
+        let mode;
+        try {
+          mode = detectMode(target, body.mode);
+        } catch (err) {
+          return json(res, 400, { error: String(err.message || err) });
+        }
         let page;
         if (target.kind === "url") {
           // Fail during open with a useful message rather than opening a blank review.
           await fetchLocalPage(target.value);
           page = store.openUrl(target.value);
+        } else if (mode === "video") {
+          page = store.openMedia(target.value, "video", normalizeMediaMeta(body));
+        } else if (mode === "photo") {
+          const items = listPhotoItems(target.value);
+          if (!items.length) {
+            return json(res, 400, { error: `No supported image or video files found in ${target.value}` });
+          }
+          page = store.openMedia(target.value, "photo", normalizeMediaMeta(body));
         } else {
-          if (!fs.existsSync(target.value)) return json(res, 404, { error: `File not found: ${target.value}` });
           page = openFile(target.value);
         }
         watchPage(page.key);
@@ -797,6 +1057,7 @@ export function createServer() {
           id,
           entryKey: page.key,
           activeKey: page.key,
+          mode,
           visited: new Set([page.key]),
           clients: new Set(),
           lastSeen: Date.now(),
@@ -808,20 +1069,91 @@ export function createServer() {
         // A poll that was about to give up for lack of a review has one now.
         for (const poller of pollers.get(page.key) || []) clearTimeout(poller.graceTimer);
         broadcastAgent(page.key);
-        return json(res, 200, { sessionId: id, key: page.key, path: `/s/${id}`, artifactToken: viewToken, leftover });
+        broadcastSessions();
+        return json(res, 200, { sessionId: id, key: page.key, mode, path: `/s/${id}`, artifactToken: viewToken, leftover });
       }
 
-      // --- the chrome page
+      // --- list active review sessions and waiting batches (used by MCP, top bar switcher & diagnostics)
+      if (route === "/api/sessions" && req.method === "GET") {
+        const entryKeys = new Set();
+        for (const session of sessions.values()) entryKeys.add(session.entryKey);
+        for (const key of batches.keys()) entryKeys.add(key);
+        const list = [];
+        for (const entryKey of entryKeys) {
+          const page = store.page(entryKey);
+          if (!page) continue;
+          const active = sessionsForEntry(entryKey);
+          const pending = batches.get(entryKey) || store.batchFromDisk(entryKey);
+          const latest = active[active.length - 1] || null;
+          const targetStr = page.kind === "url" ? page.url : page.file;
+          const filename = page.kind === "url" ? new URL(page.url).pathname || page.url : path.basename(page.file);
+          list.push({
+            key: entryKey,
+            target: targetStr,
+            filename,
+            mode: page.mode || "docs",
+            review_open: active.length > 0,
+            session_id: latest ? latest.id : null,
+            session_ids: active.map((s) => s.id),
+            path: latest ? `/s/${latest.id}` : null,
+            feedback_waiting: !!pending,
+            agent_listening: (pollers.get(entryKey) || new Set()).size > 0,
+            unsent: unsentCounts(entryKey),
+          });
+        }
+        return json(res, 200, { sessions: list });
+      }
+
+      // --- non-blocking ack (used by MCP ack_review_feedback and CLI ack)
+      if (route === "/api/ack" && req.method === "POST") {
+        const body = await readBody(req);
+        const rawTarget = body.target || body.file || "";
+        if (!rawTarget) return json(res, 400, { error: "target is required" });
+        const entryKey = targetKey(rawTarget);
+        const acknowledged = ack(entryKey);
+        return json(res, 200, { ok: true, acknowledged });
+      }
+
+      // --- the chrome page (dispatches to Docs, Video, or Photo stage)
       if (route.startsWith("/s/")) {
         const id = route.slice(3);
-        if (!sessions.has(id)) {
+        const session = sessions.get(id);
+        if (!session) {
           res.writeHead(404, { "content-type": "text/plain" });
           return res.end("This review session has ended. Run human-review <target> again.");
         }
-        seen(sessions.get(id));
-        const shell = fs.readFileSync(path.join(here, "chrome.html"), "utf8");
+        seen(session);
+        const page = store.page(session.activeKey);
+        const mode = page?.mode || session.mode || "docs";
+        const shellFile = mode === "video" ? "video-stage.html" : mode === "photo" ? "photo-stage.html" : "chrome.html";
+        const shell = fs.readFileSync(path.join(here, shellFile), "utf8");
         res.writeHead(200, { "content-type": MIME[".html"], "cache-control": "no-store" });
         return res.end(shell.replace("__SESSION_ID__", id).replace("__TOKEN__", token));
+      }
+
+      // --- media streaming for Video and Photo stages (guarded by unguessable viewToken)
+      if (route.startsWith("/media/")) {
+        const parts = route.slice("/media/".length).split("/");
+        const [vt, key = ""] = parts;
+        const tail = parts.slice(2).join("/");
+        const page = vt === viewToken ? store.page(key) : null;
+        if (!page || (page.mode !== "video" && page.mode !== "photo")) {
+          res.writeHead(404, { "content-type": "text/plain" });
+          return res.end("Unknown media");
+        }
+        if (page.mode === "video") {
+          if (tail) {
+            res.writeHead(404, { "content-type": "text/plain" });
+            return res.end("Not found");
+          }
+          return serveRangeFile(req, res, page.file);
+        }
+        const asset = resolvePhotoAsset(page.file, tail || path.basename(page.file));
+        if (!asset) {
+          res.writeHead(403, { "content-type": "text/plain" });
+          return res.end("Forbidden");
+        }
+        return serveRangeFile(req, res, asset);
       }
 
       // --- the reviewed page itself, plus sibling assets for file targets.
@@ -942,17 +1274,82 @@ export function createServer() {
 
         if (action === "comment" && req.method === "POST") {
           const body = await readBody(req);
+          const page = store.page(key);
+          const allowedKind = ["element", "selection", "timestamp", "pin", "overall"].includes(body.kind) ? body.kind : "selection";
           const comment = {
             id: uid("c"),
-            kind: body.kind === "element" ? "element" : "selection",
+            kind: allowedKind,
             quote: String(body.quote || ""),
             anchor: body.anchor || null,
-            feedback: String(body.feedback || ""),
+            feedback: String(body.feedback || "").trim(),
             createdAt: Date.now(),
           };
+          const check = (page.meta?.checks || []).find((c) => c.id === body.check);
+          if (check && !isOverall(comment)) comment.check = check.id;
+          const onPicture = [body.x, body.y].every((n) => n !== undefined && n !== null && n !== "" && Number.isFinite(Number(n)));
+          const placePin = () => {
+            if (!onPicture) return;
+            comment.x = Number(Math.min(1, Math.max(0, Number(body.x))).toFixed(4));
+            comment.y = Number(Math.min(1, Math.max(0, Number(body.y))).toFixed(4));
+          };
+          if (isOverall(comment)) {
+            comment.quote = "";
+            comment.anchor = null;
+          } else if (allowedKind === "timestamp" || page.mode === "video") {
+            const t = Math.max(0, Number(body.t) || 0);
+            comment.kind = "timestamp";
+            comment.t = Number(t.toFixed(3));
+            comment.timecode = String(body.timecode || formatTimecode(t));
+            placePin();
+            if (body.scene) comment.scene = String(body.scene);
+            if (!comment.quote) comment.quote = comment.timecode;
+          } else if (allowedKind === "pin" || page.mode === "photo") {
+            comment.kind = "pin";
+            comment.file = String(body.file || path.basename(page.file));
+            placePin();
+            if (body.t !== undefined && body.t !== null && body.t !== "" && Number.isFinite(Number(body.t))) {
+              const t = Math.max(0, Number(body.t));
+              comment.t = Number(t.toFixed(3));
+              comment.timecode = String(body.timecode || formatTimecode(t));
+            }
+            if (!comment.quote) comment.quote = comment.timecode ? `${comment.file} @ ${comment.timecode}` : comment.file;
+          }
           if (!comment.feedback) return json(res, 400, { error: "empty feedback" });
           store.addComment(key, comment);
+          if (check) store.setCheck(key, check.id, "");
           return json(res, 200, { comment, page: pageState(key) });
+        }
+
+        if (action === "triage" && req.method === "POST") {
+          const page = store.page(key);
+          if (page.mode !== "photo") return json(res, 400, { error: "triage is only available in photo mode" });
+          const body = await readBody(req);
+          const file = String(body.file || "");
+          const decision = String(body.decision || "");
+          if (!["keep", "reject", ""].includes(decision)) {
+            return json(res, 400, { error: "decision must be keep, reject, or empty" });
+          }
+          const items = listPhotoItems(page.file);
+          if (!items.some((item) => item.name === file)) {
+            return json(res, 404, { error: `unknown photo: ${file}` });
+          }
+          store.setTriage(key, file, decision);
+          return json(res, 200, { page: pageState(key) });
+        }
+
+        if (action === "check" && req.method === "POST") {
+          const body = await readBody(req);
+          const check = (store.page(key).meta?.checks || []).find((c) => c.id === body.id);
+          if (!check) return json(res, 404, { error: "unknown suggestion" });
+          if (body.crop !== undefined) {
+            const crop = body.crop && normalizeCrop(body.crop);
+            if (!check.crop || (body.crop && !crop)) return json(res, 400, { error: "invalid crop" });
+            store.setCrop(key, check.id, crop);
+            return json(res, 200, { page: pageState(key) });
+          }
+          if (!["ok", ""].includes(body.decision)) return json(res, 400, { error: "decision must be ok or empty" });
+          store.setCheck(key, check.id, body.decision);
+          return json(res, 200, { page: pageState(key) });
         }
 
         if (action === "comment" && req.method === "DELETE") {
@@ -969,10 +1366,16 @@ export function createServer() {
           );
           if (carrying && !carrying[1].delivered && !(carrying[1].priorCleanup || []).some((e) => e.ids.includes(tail))) {
             // Sent but not yet taken: the waiting batch can still be reworded in place.
+            const before = store.page(key).comments.find((c) => c.id === tail);
+            const wasOverall = before && isOverall(before) ? before.feedback : "";
             if (!store.updateComment(key, tail, feedback)) return json(res, 404, { error: "unknown comment" });
             const [entryKey, record] = carrying;
-            for (const page of record.batch.pages) {
-              for (const comment of page.comments) if (comment.id === tail) comment.feedback = feedback;
+            if (wasOverall) record.batch.overall_note = record.batch.overall_note.replace(wasOverall, () => feedback);
+            for (const page of record.batch.pages || []) {
+              for (const comment of page.comments || []) if (comment.id === tail) comment.feedback = feedback;
+            }
+            for (const comment of record.batch.comments || []) {
+              if (comment.id === tail) comment.feedback = feedback;
             }
             store.setBatch(entryKey, record);
             return json(res, 200, { delivery: "updated-pending", page: pageState(key) });
@@ -990,7 +1393,7 @@ export function createServer() {
         if (action === "edit" && req.method === "POST") {
           const body = await readBody(req);
           const label = String(body.label || "Document");
-          const kind = body.kind === "deleted" ? "deleted" : body.kind === "moved" ? "moved" : "edited";
+          const kind = ["deleted", "moved", "inserted"].includes(body.kind) ? body.kind : "edited";
           let truncated = false;
           const cap = (s) => {
             if (typeof s !== "string") return undefined;
@@ -1019,6 +1422,7 @@ export function createServer() {
           const fields = [cap(body.before), cap(body.after), cap(body.before_html), cap(body.after_html)];
           const extra = {
             ...(kind === "moved" ? { moved_after: cap(body.moved_after) || "", moved_before: cap(body.moved_before) || "" } : {}),
+            ...(kind === "inserted" ? { inserted_after: cap(body.inserted_after) || "", inserted_before: cap(body.inserted_before) || "" } : {}),
             ...(stagedAssets.length ? { staged_assets: stagedAssets } : {}),
             ...(truncated ? { truncated: true } : {}),
           };
@@ -1029,7 +1433,7 @@ export function createServer() {
         // Undo of a delete or move: the block is back where it was.
         if (action === "edit" && req.method === "DELETE") {
           const body = await readBody(req);
-          const kind = body.kind === "deleted" ? "deleted" : body.kind === "moved" ? "moved" : "edited";
+          const kind = ["deleted", "moved", "inserted"].includes(body.kind) ? body.kind : "edited";
           store.removeEdit(key, String(body.label || ""), kind);
           return json(res, 200, { page: pageState(key) });
         }
@@ -1128,7 +1532,7 @@ export function createServer() {
 
         if (action === "send" && req.method === "POST") {
           const body = await readBody(req);
-          const result = sendBatch(body.sessionId, body.note);
+          const result = sendBatch(body.sessionId, body.note, { approve: !!body.approve });
           if (result.error) return json(res, 400, result);
           return json(res, 200, { ok: true, page: pageState(key) });
         }
