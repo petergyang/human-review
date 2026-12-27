@@ -210,7 +210,7 @@ function render() {
   if (!page) return;
   const label = page.filename || "Human Review";
   document.title = `${label} · Human Review`;
-  renderTargetCrumb({ file: label });
+  renderTargetCrumb({ folder: page.copy ? "Copy" : "", file: label });
   renderTopAgentState(state.agent);
 
   const comments = allComments();
@@ -271,7 +271,7 @@ function render() {
     if (lost) tag.title = "The text this comment was on is no longer on the page";
 
     card.append(quote, tag, remove, body, clampNote(body));
-    const talk = buildThread(comment);
+    const talk = buildThread(comment, state.active === comment.id);
     if (talk) card.append(talk);
     const stands = buildState(comment);
     if (stands) card.append(stands);

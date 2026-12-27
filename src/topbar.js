@@ -242,12 +242,13 @@ const NOTE_STATES = {
 /** True when the agent has not read a comment yet, so it can still be reworded. */
 export const isUnread = (c) => !c.sent && !c.thread?.length && (!c.state || c.state === "new" || c.state === "sent");
 
-/** The conversation under a comment. Null when there is none. */
-export function buildThread(comment) {
+/** The conversation under a comment. Once it is done, only what came of it, until it is opened. */
+export function buildThread(comment, open = false) {
   if (!comment.thread?.length) return null;
+  const lines = comment.state === "done" && !open ? comment.thread.slice(-1) : comment.thread;
   const box = document.createElement("div");
   box.className = "talk";
-  for (const { from, text } of comment.thread) {
+  for (const { from, text } of lines) {
     const line = document.createElement("div");
     line.className = `said-by ${from === "agent" ? "agent" : "you"}`;
     const who = document.createElement("span");
@@ -310,7 +311,7 @@ export function buildNote({ marker, kind = "pin", text, sent = false, active = f
   const foot = document.createElement("div");
   foot.className = "note-foot";
   foot.append(clampNote(body));
-  const talk = comment && buildThread(comment);
+  const talk = comment && buildThread(comment, active);
   const state = comment && buildState(comment);
   if (state) foot.append(state);
   else if (sent) {

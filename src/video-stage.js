@@ -593,8 +593,8 @@ function openComment(c) {
 function noteFor(c, kind = isOverall(c) ? "general" : "time") {
   return buildNote({
     kind,
-    marker: clock(c.fixed_t ?? c.t),
-    text: c.t_end ? `${spanOf(c)}  ${c.feedback}` : c.feedback,
+    marker: c.fixed_t === undefined ? spanOf(c) : clock(c.fixed_t),
+    text: c.feedback,
     comment: c,
     active: activeCommentId === c.id,
     onEdit: () => editComment(c.id),
@@ -978,7 +978,7 @@ const topbar = initTopbar({
 function renderAll() {
   if (!page) return;
   const filename = page.filename || "Video";
-  renderTargetCrumb({ folder: page.folder || "", file: filename });
+  renderTargetCrumb({ folder: page.copy ? "Copy" : page.folder || "", file: filename });
   document.title = `${filename} · Human Review`;
   fps = page.meta?.fps || 30;
   renderChecks();

@@ -1010,7 +1010,7 @@ function renderAgentState() {
 function renderAll() {
   if (!page) return;
   ensureSelection();
-  const folder = page.isDirectory ? page.folder || page.filename : "";
+  const folder = page.copy ? "Copy" : page.isDirectory ? page.folder || page.filename : "";
   const file = view === "grid" && folder ? "" : activeFile || page.filename;
   renderTargetCrumb({ folder, file });
   document.title = `${file || folder} · Human Review`;
