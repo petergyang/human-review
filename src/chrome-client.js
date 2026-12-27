@@ -8,7 +8,7 @@ import { tidy } from "./anchor-text.js";
 import { pageUrl, replacePage } from "./chrome-session.js";
 import { normalizeHref } from "./editing.js";
 import { framePolicy } from "./frame-policy.js";
-import { agentPrompt, buildState, buildThread, clampNote, fillBox, initDictation, initTheme, initTopbar, isSwitchingSession, isUnread, makeApi, makeDraft, openTarget, renderSend, renderTargetCrumb, renderTopAgentState, setIcon, toastEdit } from "./topbar.js";
+import { agentPrompt, buildState, buildThread, clampNote, fillBox, initDictation, initTheme, initTopbar, isSwitchingSession, isUnread, makeApi, makeDraft, openTarget, renderSend, renderTargetCrumb, renderTopAgentState, setIcon, toastEdit, wantsAnswer } from "./topbar.js";
 
 /**
  * True when an "Enter" keydown is really an IME confirming its composition
@@ -379,7 +379,8 @@ function render() {
   send.disabled = nothingNew || busy;
   const settled = state.sent || (nothingNew && (delivered || queued || stranded));
   // The agent pill beside the button says what happens to it from here.
-  renderSend(!settled ? "Make changes" : delivered ? "Making changes" : "Sent", settled ? 0 : total + (hasNote ? 1 : 0));
+  renderSend(settled ? "Sent" : "Make changes", settled ? 0 : total, comments.some(wantsAnswer));
+  send.hidden = nothingNew && !settled;
 
   // If nothing is polling, the loop would otherwise dead-end silently, so hand
   // over the exact command to run. Server-authoritative, so it survives a browser refresh.
@@ -425,6 +426,7 @@ async function saveEdit() {
       const body = JSON.stringify({ reply: feedback, sessionId: state.sessionId, ask: !shipping });
       state.page = (await api(`/api/page/${state.key}/comment/${comment.id}`, { method: "POST", body })).page;
       state.sent = false;
+      asked = state.editing;
     } catch (err) {
       return toast(err.message);
     }
@@ -514,7 +516,7 @@ async function openCompose(detail) {
 }
 
 /** A comment on a whole block is named by the block's first words. */
-const nameOf = (item) => item.anchor?.text || item.quote;
+const nameOf = (item) => item.fixed_quote || item.anchor?.text || item.quote;
 /** "Before we left · p 3" is exact for the agent. People only need the heading. */
 const BLOCK_SUFFIX = / · (new )?(p|li|ul|ol|dl|dt|dd|div|section|article|figure|figcaption|blockquote|pre|table|t[rdh]|img|svg|video|h[1-6])( \d+)?$/;
 
@@ -536,6 +538,15 @@ function cancelCompose() {
 let shipping = false; // Make changes was pressed, so nothing needs an answer first
 
 /** Enter: the agent gets this now and writes back. Nothing is edited yet. */
+/** The last comment sent. If the agent asks back, the box turns to it, unless you moved on. */
+let asked = "";
+function answerNext() {
+  const c = allComments().find((x) => x.id === asked);
+  const idle = !state.editing && !state.compose && !$("composeText").value.trim();
+  const here = document.activeElement === $("composeText") || document.activeElement === document.body;
+  if (idle && here && wantsAnswer(c)) editComment(c.id);
+}
+
 async function commitCompose() {
   dictation.stop();
   const compose = state.compose;
@@ -558,6 +569,7 @@ async function commitCompose() {
   state.page = result.page;
   state.active = result.comment.id;
   state.sent = false;
+  asked = result.comment.id;
   // A comment picked up from an earlier window has no live highlight to keep.
   if (compose) toFrame({ type: "eh:anchors", comments: anchored() });
   render();
@@ -889,7 +901,8 @@ $("handoffCopy").addEventListener("click", async (event) => {
       button.textContent = "Copy prompt";
     }, 1600);
   } catch {
-    toast("Couldn't copy — select the prompt and copy it manually");
+    $("handoffCmd").parentElement.hidden = false;
+    toast("Couldn't copy. Select the prompt instead.");
   }
 });
 
@@ -963,8 +976,10 @@ function connect() {
     });
   });
   source.addEventListener("agent", (event) => {
+    const was = state.agent;
     state.agent = JSON.parse(event.data).state;
     render();
+    if (state.agent === "working" && was !== "working") refresh().catch(() => {});
   });
   source.addEventListener("sessions", () => {
     topbar.refreshSessions();
@@ -977,7 +992,9 @@ function connect() {
   };
   source.addEventListener("refresh", async (event) => {
     await refresh().catch(() => {});
-    if (JSON.parse(event.data || "{}").reply && state.agent !== "working") toast("Your agent replied");
+    if (!JSON.parse(event.data || "{}").reply || state.agent === "working") return;
+    answerNext();
+    if (document.body.classList.contains("collapsed")) toast("Your agent replied");
   });
   let lost = false;
   source.onopen = () => {

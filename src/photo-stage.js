@@ -1213,7 +1213,8 @@ $("handoffCopy").onclick = async () => {
     await navigator.clipboard.writeText($("handoffCmd").textContent);
     toast("Copied");
   } catch {
-    toast("Couldn't copy. Select the command instead.");
+    $("handoffCmd").parentElement.hidden = false;
+    toast("Couldn't copy. Select the prompt instead.");
   }
 };
 

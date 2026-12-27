@@ -234,7 +234,7 @@ export function clampNote(body) {
 }
 
 const NOTE_STATES = {
-  sent: "Sent",
+  sent: "Saved",
   replying: "Agent is replying…",
   working: "Making this change…",
   done: "Done",
@@ -262,6 +262,12 @@ export function buildThread(comment, open = false) {
   return box;
 }
 
+/** True when the agent asked something: a question, or options to pick from. */
+export const wantsAnswer = (c) => {
+  const last = c?.state === "open" && c.thread?.at(-1);
+  return !!last && last.from === "agent" && (/\?/.test(last.text) || /^\s*[12][.)]\s/m.test(last.text));
+};
+
 /** Where a comment stands, or what you can do next. Null when there is nothing to say. */
 export function buildState(comment) {
   const label = NOTE_STATES[comment.state] || (comment.state === "open" && comment.thread?.length ? "Reply" : "");
@@ -283,6 +289,7 @@ export function buildNote({ marker, kind = "pin", text, sent = false, active = f
   const note = document.createElement("div");
   note.className = `note-item${active ? " active" : ""}${sent ? " sent" : ""}`;
   if (comment?.state) note.classList.add(`is-${comment.state}`);
+  if (comment?.t_end && marker.includes(" to ")) note.classList.add("stretch");
   note.title = `Click to ${act}`;
   note.addEventListener("click", onEdit);
 
@@ -499,6 +506,7 @@ export function renderTopAgentState(state) {
     lost: "Reconnecting…",
   };
   pill.hidden = !labels[state];
+  pill.classList.toggle("stranded", state === "stranded");
   dot.className = `agent-dot ${state || ""}`;
   text.textContent = labels[state] || "";
 }

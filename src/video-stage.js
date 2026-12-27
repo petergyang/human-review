@@ -10,6 +10,7 @@ import {
   isSubmitEnter,
   isSwitchingSession,
   isUnread,
+  wantsAnswer,
   isTyping,
   makeApi,
   makeDraft,
@@ -435,6 +436,9 @@ const checkOf = (c) =>
   isOverall(c) ? undefined : checks().find((k) => (c.check ? c.check === k.id : Math.abs((Number(c.t) || 0) - k.t) < 0.06));
 /** Everything on the page: what is open, and what the last changes settled. */
 const allComments = () => [...(page?.comments || []), ...(page?.done || [])];
+/** Where a comment points now: at its fix, once there is one. */
+const isMoved = (c) => c.fixed_t !== undefined && !page.newVersion;
+const momentOf = (c) => (isMoved(c) ? clock(c.fixed_t) : spanOf(c));
 /** "00:12", or "00:12 to 00:18" for a comment on a stretch. */
 const spanOf = (c) => (c.t_end ? `${clock(c.t)} to ${clock(c.t_end)}` : clock(c.t));
 const commentsOnCheck = (check) => allComments().filter((c) => checkOf(c) === check);
@@ -593,7 +597,7 @@ function openComment(c) {
 function noteFor(c, kind = isOverall(c) ? "general" : "time") {
   return buildNote({
     kind,
-    marker: c.fixed_t === undefined ? spanOf(c) : clock(c.fixed_t),
+    marker: momentOf(c),
     text: c.feedback,
     comment: c,
     active: activeCommentId === c.id,
@@ -618,7 +622,11 @@ function updateSend() {
   const sent = !count && isSent(agentState);
   sendBtn.disabled = sending || sent;
   const waiting = checks().some((k) => !checkStatus(k));
-  renderSend(count ? "Make changes" : sent ? (agentState === "working" ? "Making changes" : "Sent") : waiting ? "Approve all" : "Approve", count, waiting);
+  // Nothing to approve until the new version is on screen, or before anything was reviewed.
+  if (!count && page?.newVersion) sendBtn.disabled = true;
+  const early = !checks().length && !page?.done?.length;
+  const quiet = count ? allComments().some(wantsAnswer) : waiting || early;
+  renderSend(count ? "Make changes" : sent ? "Sent" : waiting ? "Approve all" : "Approve", page?.unsent?.comments || 0, quiet);
 }
 
 async function post(body) {
@@ -656,7 +664,7 @@ function renderTarget() {
   const about = c ? isOverall(c) : whole;
   const time = c ? Number(c.t) || 0 : composeTime();
   const back = replying(c);
-  const moment = c ? spanOf(c) : range ? `${clock(range.from)} to ${clock(range.to)}` : clock(time);
+  const moment = c ? momentOf(c) : range ? `${clock(range.from)} to ${clock(range.to)}` : clock(time);
   const text = (back ? "Reply  " : c ? "Editing  " : "") + (check ? `${clock(spot ? spot.t : check.t)}  ${check.label}` : about ? "Whole video" : moment) + (spot ? "  Pinned" : "");
   if ($("target").textContent !== text) $("target").textContent = text;
   $("targetClear").hidden = whole && !c;
@@ -769,10 +777,20 @@ const syncAdd = () => {
 };
 
 /** Enter: save what is typed, or accept the open suggestion if nothing is. */
+/** The last comment sent. If the agent asks back, the box turns to it, unless you moved on. */
+let asked = "";
+function answerNext() {
+  const c = allComments().find((x) => x.id === asked);
+  if (!wantsAnswer(c) || editing || openCheck >= 0 || composeText.value.trim() || !video.paused) return;
+  const at = video.currentTime || 0;
+  if (isOverall(c) || [c.t, c.t_end].some((t) => Math.abs(Number(t) - at) < 0.2)) editComment(c.id);
+}
+
 async function submit() {
   if (editing) {
     if (!composeText.value.trim()) return;
     const from = replying() ? -1 : openCheck; // a reply stays with its conversation
+    if (from < 0) asked = editing;
     await finishEdit();
     if (editing) return; // it did not save
     return from >= 0 ? openNext(from) : closePoint();
@@ -790,6 +808,7 @@ async function submit() {
   const saved = at >= 0 ? await postAt(pin?.t ?? checks()[at].t, feedback, checks()[at], pin) : whole ? await post({ kind: "overall", feedback }) : await postAt(composeTime(), feedback, null, pin, range);
   saving = false;
   if (!saved) return syncAdd();
+  asked = page.comments.at(-1)?.id || "";
   composeText.value = "";
   clearAim();
   whole = false;
@@ -880,7 +899,8 @@ async function handleSend() {
   try {
     page = (await api(`/api/page/${pageKey}/send`, { method: "POST", body: { sessionId, note: "", approve } })).page;
     renderAll();
-    toast(approve ? "Approved" : agentState === "stranded" ? "Saved for your agent" : "Your agent is making the changes");
+    if (approve) toast("Approved");
+    else if (agentState === "stranded") toast("Saved for your agent");
   } catch (err) {
     toast(err.message);
   } finally {
@@ -894,7 +914,8 @@ $("handoffCopy").onclick = async () => {
     await navigator.clipboard.writeText($("handoffCmd").textContent);
     toast("Copied");
   } catch {
-    toast("Couldn't copy. Select the command instead.");
+    $("handoffCmd").parentElement.hidden = false;
+    toast("Couldn't copy. Select the prompt instead.");
   }
 };
 
@@ -992,7 +1013,9 @@ function renderAll() {
 }
 
 /** Swap in the newest cut, at the same spot. */
+/** The new cut starts from the top, unless a comment is half typed about this moment. */
 async function loadCut() {
+  const typing = !!composeText.value.trim();
   const wasAt = video.currentTime || 0;
   page = (await api(`/api/page/${pageKey}/load`, { method: "POST", body: { sessionId } })).page;
   const ready = new Promise((resolve) => {
@@ -1001,10 +1024,11 @@ async function loadCut() {
   });
   video.src = `${page.mediaUrl}?v=${page.mediaVersion}`;
   await ready;
-  seek(wasAt);
+  if (!typing) clearAim();
+  seek(typing ? wasAt : 0);
   renderAll();
 }
-$("newCut").onclick = () => loadCut().then(() => toast("This is the new version"), (err) => toast(err.message));
+$("newCut").onclick = () => loadCut().catch((err) => toast(err.message));
 
 async function refreshPage() {
   page = await api(`/api/page/${pageKey}?session=${encodeURIComponent(sessionId)}`);
@@ -1053,13 +1077,17 @@ async function boot() {
     target: reviewed,
     on: {
       agent: (data) => {
+        const was = agentState;
         agentState = data.state || "idle";
         renderAgentState();
+        if (agentState === "working" && was !== "working") refreshPage().catch(() => {});
       },
       sessions: () => topbar.refreshSessions(),
       refresh: async (data) => {
         await refreshPage().catch(() => {});
-        if (data.reply && agentState !== "working") toast("Your agent replied");
+        if (!data.reply || agentState === "working") return;
+        answerNext();
+        if (document.body.classList.contains("collapsed")) toast("Your agent replied");
       },
       // A new cut waits for a click, so it never cuts into what is playing.
       reload: async () => {

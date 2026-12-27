@@ -186,6 +186,11 @@
 .is-done .note-text { color: var(--muted); }
 /* The conversation under a comment */
 .talk { grid-column: 2 / -1; display: grid; gap: 8px; margin: 2px 4px 0 0; }
+/* A start and an end take the first line to themselves. */
+.note-item.stretch { grid-template-columns: 1fr auto; }
+.note-item.stretch .note-mark { grid-area: 1 / 1; justify-self: start; }
+.note-item.stretch .remove { grid-area: 1 / 2; }
+.note-item.stretch :is(.note-text, .talk, .note-foot) { grid-column: 1 / -1; }
 .doc-note .talk { grid-column: 1 / -1; margin-top: 6px; }
 .doc-note > .sent-tag:last-child { grid-column: 1 / -1; margin-top: 4px; }
 .said-by { padding-left: 10px; border-left: 2px solid var(--stroke); }

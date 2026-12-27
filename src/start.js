@@ -87,7 +87,7 @@ addEventListener("drop", (e) => {
       name.textContent = entry.name;
       const note = document.createElement("span");
       note.className = "session-status";
-      note.textContent = entry.comments ? `${entry.comments} ${entry.comments === 1 ? "comment" : "comments"}` : entry.copy ? "Copy" : entry.folder;
+      note.textContent = entry.comments ? `${entry.comments} open ${entry.comments === 1 ? "comment" : "comments"}` : entry.copy ? "Copy" : "";
       row.append(glyph, name, note);
       row.onclick = () => run("Opening…", () => openReview(entry.target));
       return row;

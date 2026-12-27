@@ -303,9 +303,12 @@ body.collapsed .rail { display: none; }
 .handoff { margin-top: 14px; }
 .handoff-title { font-weight: 600; }
 .handoff-body { margin: 2px 0 8px; color: var(--muted); font-size: 13px; }
+/* The panel already says it, with what to do about it. */
+body:not(.collapsed) .agent-pill.stranded { display: none; }
 .handoff-cmd { max-height: 120px; overflow: auto; padding: 10px 12px; border-radius: 8px; background: var(--wash); }
 .handoff-cmd code { font: 12px/1.5 var(--mono); letter-spacing: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.handoff .btn-ghost { margin: 6px 0 0 -10px; color: var(--accent-text); }
+.handoff .btn-primary { margin-top: 4px; }
+.handoff-cmd + .btn-primary { margin-top: 10px; }
 
 /* -------------------------------------------------- toast, ended, dialog */
 

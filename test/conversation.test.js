@@ -270,3 +270,20 @@ test("a comment on the whole page keeps its id and conversation in the batch", a
   assert.equal(batch.overall_comments[0].id, comment.id);
   assert.equal(batch.overall_comments[0].thread.at(-1).text, "1. Bolder 2. Shorter");
 });
+
+test("writing back on a finished comment is about the fix, not the old spot", async (t) => {
+  const file = htmlFile("fixed.html");
+  const { port, token, dispose } = await start(0);
+  t.after(() => dispose());
+  const opened = await open(port, token, file);
+  const { comment } = await ask(port, token, opened, { kind: "selection", quote: "Alpha", feedback: "Too formal" });
+  await poll(port, token, file).promise;
+  await send(port, token, opened.key, opened.sessionId);
+  await poll(port, token, file).promise;
+  await reply(port, token, file, [{ id: comment.id, text: "Rewrote it.", quote: "Beta" }]);
+  await request(port, token, { method: "POST", route: "/api/ack", body: { target: file } });
+  assert.equal((await page(port, token, opened)).done[0].id, comment.id);
+  await request(port, token, { method: "POST", route: `/api/page/${opened.key}/comment/${comment.id}`, body: { reply: "Still stiff", ask: true, sessionId: opened.sessionId } });
+  const [message] = (await poll(port, token, file).promise).messages;
+  assert.equal(message.quote, "Beta");
+});

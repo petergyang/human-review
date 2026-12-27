@@ -411,6 +411,15 @@ export class Store {
       if (done && from === "user") {
         page.done = page.done.filter((c) => c !== done);
         page.comments.push(done);
+        // The old spot is gone with the old version, so it is about the fix now.
+        if (done.fixed_t !== undefined) {
+          done.t = done.fixed_t;
+          for (const old of ["fixed_t", "t_end", "timecode", "scene", "x", "y"]) delete done[old];
+        }
+        if (done.fixed_quote) {
+          Object.assign(done, { kind: "selection", quote: done.fixed_quote, anchor: { quote: done.fixed_quote } });
+          delete done.fixed_quote;
+        }
       }
       found = page.comments.find((c) => c.id === id) || done || null;
       if (!found) return;
