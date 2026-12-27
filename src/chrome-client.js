@@ -8,7 +8,7 @@ import { tidy } from "./anchor-text.js";
 import { pageUrl, replacePage } from "./chrome-session.js";
 import { normalizeHref } from "./editing.js";
 import { framePolicy } from "./frame-policy.js";
-import { clampNote, fillBox, initDictation, initTheme, initTopbar, isSwitchingSession, renderSend, renderTargetCrumb, renderTopAgentState, setIcon, toastEdit } from "./topbar.js";
+import { agentPrompt, buildState, buildThread, clampNote, fillBox, initDictation, initTheme, initTopbar, isSwitchingSession, isUnread, makeApi, makeDraft, openTarget, renderSend, renderTargetCrumb, renderTopAgentState, setIcon, toastEdit, wantsAnswer } from "./topbar.js";
 
 /**
  * True when an "Enter" keydown is really an IME confirming its composition
@@ -41,19 +41,7 @@ const state = {
   dynamic: false,
   framePolicy: null,
   artifactToken: "",
-  leftover: null,
 };
-
-/**
- * Most reviewers drive an agent from a chat (Claude Code, Codex, Cursor), not
- * a bare terminal — so the handoff is a prompt the agent can act on, with the
- * poll command embedded for anyone who does live in a shell.
- */
-function handoffPrompt(pollCommand) {
-  const cmd = String(pollCommand || "").trim();
-  if (!cmd) return "";
-  return `Start \`${cmd}\` in the background and end your turn; it exits when I hit Send. Apply the feedback it prints, then start it again with --ack.`;
-}
 
 // ------------------------------------------------------------------- server
 
@@ -70,6 +58,13 @@ async function api(path, options) {
   }
   return res.json();
 }
+
+const draft = makeDraft(makeApi(state.token));
+
+/** Everything on the page: what is open, and what the last changes settled. */
+const allComments = () => [...(state.page?.comments || []), ...(state.page?.done || [])];
+/** Until the agent reads a comment it can be reworded. After that you write back. */
+const replying = (c) => !!c && !isUnread(c);
 
 // Keep the reviewed app on a different loopback origin from the review shell.
 // This gives route-aware frameworks a real origin without exposing the parent UI.
@@ -141,15 +136,25 @@ function flushFrame() {
 
 async function loadPage(key, { reload = true } = {}) {
   const returning = state.page;
+  const moved = state.key !== key;
   state.key = key;
   replacePage(state, await api(pageUrl(key, state.sessionId)));
   state.framePolicy = framePolicy(state.page, ARTIFACT_ORIGIN);
   frame.setAttribute("sandbox", state.framePolicy.sandbox);
   state.orphans = new Set();
-  state.compose = null;
-  if (state.editing) $("composeText").value = "";
-  state.editing = null;
-  state.active = null;
+  if (moved) {
+    // What was typed stays with the page it was typed on.
+    const held = state.page.draft;
+    draft.follow(key, held);
+    $("composeText").value = held?.text || "";
+    state.compose = held?.about?.compose || null;
+    state.editing = state.active = held?.about?.comment || null;
+  } else {
+    state.compose = null;
+    if (state.editing) $("composeText").value = "";
+    state.editing = null;
+    state.active = null;
+  }
   state.sent = false;
   state.dynamic = false;
   state.baseHash = null;
@@ -205,10 +210,10 @@ function render() {
   if (!page) return;
   const label = page.filename || "Human Review";
   document.title = `${label} · Human Review`;
-  renderTargetCrumb({ file: label });
+  renderTargetCrumb({ folder: page.copy ? "Copy" : "", file: label });
   renderTopAgentState(state.agent);
 
-  const comments = page.comments || [];
+  const comments = allComments();
   const edits = page.edits || [];
 
   $("count").textContent = String(comments.length + edits.length);
@@ -219,19 +224,21 @@ function render() {
   const editing = comments.find((c) => c.id === state.editing);
   if (!editing) state.editing = null;
   const about = editing ? (editing.kind === "overall" ? null : editing) : state.compose;
-  $("target").textContent = (editing ? "Editing  " : "") + (about ? tidy(nameOf(about), 140) : "Whole page");
+  const back = replying(editing);
+  $("target").textContent = (back ? "Reply  " : editing ? "Editing  " : "") + (about ? tidy(nameOf(about), 140) : "Whole page");
   $("targetClear").hidden = !state.compose && !editing;
-  $("targetClear").title = editing ? "Stop editing" : "Comment on the whole page instead";
+  $("targetClear").title = back ? "Stop replying" : editing ? "Stop editing" : "Comment on the whole page instead";
   $("targetClear").setAttribute("aria-label", $("targetClear").title);
-  box.placeholder = state.compose ? "Add a comment…" : "Add a comment, or select something on the page first";
+  box.placeholder = back ? (editing.state === "done" ? "Still not right? Say what to change" : "Write back to your agent…") : state.compose ? "Add a comment…" : "Add a comment, or select something on the page first";
   $("composeAdd").disabled = !box.value.trim();
+  if (!editing || back) draft.save(box.value, editing ? { comment: editing.id } : { compose: state.compose });
 
   // --- comment cards
   const list = $("cards");
   list.textContent = "";
   for (const comment of comments) {
     const card = document.createElement("div");
-    card.className = `note-item doc-note${state.active === comment.id ? " active" : ""}`;
+    card.className = `note-item doc-note${state.active === comment.id ? " active" : ""} is-${comment.state}`;
     card.dataset.id = comment.id;
 
     const quote = document.createElement("button");
@@ -260,11 +267,15 @@ function render() {
     const lost = state.orphans.has(comment.id);
     const tag = document.createElement("span");
     tag.className = "sent-tag";
-    tag.textContent = lost ? "Text is gone" : comment.sent ? "Sent" : "";
+    tag.textContent = lost && comment.state !== "done" ? "Text is gone" : "";
     if (lost) tag.title = "The text this comment was on is no longer on the page";
 
     card.append(quote, tag, remove, body, clampNote(body));
-    card.title = "Click to edit";
+    const talk = buildThread(comment, state.active === comment.id);
+    if (talk) card.append(talk);
+    const stands = buildState(comment);
+    if (stands) card.append(stands);
+    card.title = replying(comment) ? "Click to reply" : "Click to edit";
     card.addEventListener("click", () => editComment(comment.id));
     list.append(card);
   }
@@ -352,12 +363,11 @@ function render() {
   // --- send: only what the agent does not have yet counts. Items from a
   // batch that is delivered or queued stay listed until the ack, marked sent.
   const otherTotal = others.reduce((sum, o) => sum + o.count, 0);
-  const unsent = page.unsent || { comments: comments.length, edits: edits.length };
+  const unsent = page.unsent || { comments: page.comments.length, edits: edits.length };
   const total = unsent.comments + unsent.edits + otherTotal;
   // An overall note is sendable on its own — the server already accepts
   // note-only batches; the button must not stay dead while one is typed.
-  const typed = $("composeText").value.trim();
-  const hasNote = !!typed && (!editing || (editing.sent && typed !== editing.feedback));
+  const hasNote = !!box.value.trim() && (!editing || editing.sent || editing.state === "done");
   const send = $("send");
   const delivered = state.agent === "working";
   const queued = state.agent === "queued";
@@ -365,35 +375,23 @@ function render() {
   // While the agent works, anything new can still be sent: it queues behind
   // the batch in flight and ships with the agent's next poll.
   const nothingNew = total === 0 && !hasNote;
-  const busy = stranded || state.sent || (queued && nothingNew);
+  const busy = state.sent || (queued && nothingNew);
   send.disabled = nothingNew || busy;
-  const settled = state.sent || (nothingNew && (delivered || queued));
+  const settled = state.sent || (nothingNew && (delivered || queued || stranded));
   // The agent pill beside the button says what happens to it from here.
-  renderSend(stranded || settled ? "Sent" : "Send feedback", busy || settled ? 0 : total);
-
-  // --- feedback left over from an earlier review of this page
-  const leftover = state.leftover;
-  const leftoverBox = $("leftover");
-  const leftoverTotal = leftover ? leftover.comments + leftover.edits : 0;
-  leftoverBox.hidden = !leftoverTotal;
-  if (leftoverTotal) {
-    const parts = [];
-    if (leftover.comments) parts.push(`${leftover.comments} ${leftover.comments === 1 ? "comment" : "comments"}`);
-    if (leftover.edits) parts.push(`${leftover.edits} ${leftover.edits === 1 ? "edit" : "edits"}`);
-    const savedNote = page.kind === "file" && !page.markdown ? " Text edits are already in the file; Discard puts the agent's version back." : "";
-    $("leftoverText").textContent = `${parts.join(" and ")} from your last review never went to the agent.${savedNote}`;
-  }
+  renderSend(settled ? "Sent" : "Make changes", settled ? 0 : total, comments.some(wantsAnswer));
+  send.hidden = nothingNew && !settled;
 
   // If nothing is polling, the loop would otherwise dead-end silently, so hand
   // over the exact command to run. Server-authoritative, so it survives a browser refresh.
   $("handoff").hidden = !stranded;
-  if (stranded) $("handoffCmd").textContent = handoffPrompt(state.pollCommand || page.pollCommand);
+  if (stranded) $("handoffCmd").textContent = agentPrompt(state.pollCommand || page.pollCommand);
 }
 
 function renderSave() {
   const line = $("saveLine");
   // Only a plain HTML file is saved as you type. Everywhere else the agent
-  // applies the edits after Send, so there is no save to report.
+  // applies the edits after Make changes, so there is no save to report.
   const page = state.page;
   line.hidden = !page?.edits?.length || page.kind === "url" || page.markdown || state.dynamic;
   if (line.hidden) return;
@@ -404,25 +402,35 @@ function renderSave() {
   else $("saveText").textContent = state.savedAt ? `Saved to ${name} · ${state.savedAt}` : `Saved to ${name}`;
 }
 
-/** Clicking a comment brings it back to the box to reword. */
+/** Clicking a comment points the box at it: to reword it, or to write back. */
 async function editComment(id) {
   if (state.editing === id) return $("composeText").focus();
   if ($("composeText").value.trim()) await commitCompose();
   if ($("composeText").value.trim()) return; // it did not save
-  const comment = state.page.comments.find((c) => c.id === id);
+  const comment = allComments().find((c) => c.id === id);
   if (!comment) return;
   if (state.compose) toFrame({ type: "eh:cancel" });
   state.compose = null;
   state.editing = id;
-  $("composeText").value = comment.feedback;
+  $("composeText").value = replying(comment) ? "" : comment.feedback;
   setActive(id, true);
-  fillBox($("composeText"), comment.feedback);
+  if (replying(comment)) $("composeText").focus();
+  else fillBox($("composeText"), comment.feedback);
 }
 
 async function saveEdit() {
-  const comment = state.page.comments.find((c) => c.id === state.editing);
+  const comment = allComments().find((c) => c.id === state.editing);
   const feedback = $("composeText").value.trim();
-  if (comment && feedback !== comment.feedback) {
+  if (replying(comment)) {
+    try {
+      const body = JSON.stringify({ reply: feedback, sessionId: state.sessionId, ask: !shipping });
+      state.page = (await api(`/api/page/${state.key}/comment/${comment.id}`, { method: "POST", body })).page;
+      state.sent = false;
+      asked = state.editing;
+    } catch (err) {
+      return toast(err.message);
+    }
+  } else if (comment && feedback !== comment.feedback) {
     try {
       const result = await api(`/api/page/${state.key}/comment/${comment.id}`, { method: "PATCH", body: JSON.stringify({ feedback }) });
       state.page = result.page;
@@ -508,12 +516,15 @@ async function openCompose(detail) {
 }
 
 /** A comment on a whole block is named by the block's first words. */
-const nameOf = (item) => item.anchor?.text || item.quote;
+const nameOf = (item) => item.fixed_quote || item.anchor?.text || item.quote;
 /** "Before we left · p 3" is exact for the agent. People only need the heading. */
 const BLOCK_SUFFIX = / · (new )?(p|li|ul|ol|dl|dt|dd|div|section|article|figure|figcaption|blockquote|pre|table|t[rdh]|img|svg|video|h[1-6])( \d+)?$/;
 
-/** Comments tied to a spot on the page, which is all the page can mark. */
-const anchored = () => (state.page?.comments || []).filter((c) => c.kind !== "overall");
+/** Comments tied to a spot on the page, which is all the page can mark. A finished one marks its fix. */
+const anchored = () =>
+  allComments()
+    .filter((c) => c.kind !== "overall")
+    .map((c) => (c.state === "done" && c.fixed_quote ? { ...c, kind: "selection", anchor: { quote: c.fixed_quote } } : c));
 
 function cancelCompose() {
   $("composeText").value = "";
@@ -524,22 +535,43 @@ function cancelCompose() {
   render();
 }
 
+let shipping = false; // Make changes was pressed, so nothing needs an answer first
+
+/** Enter: the agent gets this now and writes back. Nothing is edited yet. */
+/** The last comment sent. If the agent asks back, the box turns to it, unless you moved on. */
+let asked = "";
+function answerNext() {
+  const c = allComments().find((x) => x.id === asked);
+  const idle = !state.editing && !state.compose && !$("composeText").value.trim();
+  const here = document.activeElement === $("composeText") || document.activeElement === document.body;
+  if (idle && here && wantsAnswer(c)) editComment(c.id);
+}
+
 async function commitCompose() {
   dictation.stop();
   const compose = state.compose;
   const feedback = $("composeText").value.trim();
   if (!feedback) return;
   if (state.editing) return saveEdit();
-  const result = await api(`/api/page/${state.key}/comment`, {
-    method: "POST",
-    body: JSON.stringify(compose ? { kind: compose.kind, quote: compose.quote, anchor: compose.anchor, feedback } : { kind: "overall", feedback }),
-  });
+  const about = compose ? { kind: compose.kind, quote: compose.quote, anchor: compose.anchor } : { kind: "overall" };
+  let result;
+  try {
+    result = await api(`/api/page/${state.key}/comment`, {
+      method: "POST",
+      body: JSON.stringify({ ...about, feedback, sessionId: state.sessionId, ask: !shipping }),
+    });
+  } catch (err) {
+    return toast(err.message);
+  }
   if (compose) toFrame({ type: "eh:commit", id: result.comment.id });
   $("composeText").value = "";
   state.compose = null;
   state.page = result.page;
   state.active = result.comment.id;
   state.sent = false;
+  asked = result.comment.id;
+  // A comment picked up from an earlier window has no live highlight to keep.
+  if (compose) toFrame({ type: "eh:anchors", comments: anchored() });
   render();
 }
 
@@ -765,7 +797,10 @@ $("composeText").addEventListener("keydown", (event) => {
 });
 
 $("send").addEventListener("click", async () => {
+  shipping = true;
   if ($("composeText").value.trim()) await commitCompose();
+  shipping = false;
+  if ($("composeText").value.trim()) return; // it did not save, and a toast says why
   try {
     await api(`/api/page/${state.key}/send`, {
       method: "POST",
@@ -796,21 +831,6 @@ $("revert").addEventListener("click", async () => {
   }
 });
 
-$("leftoverKeep").addEventListener("click", () => {
-  state.leftover = null;
-  render();
-});
-
-$("leftoverDiscard").addEventListener("click", async () => {
-  try {
-    await api(`/api/page/${state.key}/discard`, { method: "POST" });
-    state.leftover = null;
-    await loadPage(state.key);
-  } catch (err) {
-    toast(err.message);
-  }
-});
-
 /** Once the review is over or the tab is leaving, nothing may open a new session. */
 let finished = false;
 
@@ -825,13 +845,21 @@ function showEnded(message) {
   const title = document.createElement("h2");
   title.textContent = "Review ended";
   const line = document.createElement("p");
-  line.textContent = message || "Unsent feedback is kept; next time you open this page you can restore or discard it. You can close this tab.";
-  overlay.append(title, line);
+  line.textContent = message || "Your comments are saved.";
+  const again = document.createElement("button");
+  again.type = "button";
+  again.className = "btn-primary";
+  again.textContent = "Reopen";
+  again.onclick = () =>
+    openTarget(makeApi(state.token), { target: state.page.url || state.page.file }).catch(() => {
+      line.textContent = "Couldn't reopen it. Ask your agent to open this page again.";
+    });
+  overlay.append(title, line, ...(state.page ? [again] : []));
   document.body.append(overlay);
 }
 
-// A closing tab says so, and the review ends unless it comes right back (a
-// reload). keepalive lets the request outlive the page; sendBeacon cannot
+// A closing tab says so. The review stays open for when it comes back.
+// keepalive lets the request outlive the page; sendBeacon cannot
 // carry the token header.
 window.addEventListener("pagehide", () => {
   if (isSwitchingSession()) return;
@@ -851,7 +879,7 @@ async function endReview() {
   const otherTotal = (state.others || []).reduce((sum, o) => sum + o.count, 0);
   const unsent = page ? (page.comments || []).length + (page.edits || []).length + otherTotal : 0;
   const message = unsent
-    ? `End this review? ${unsent} unsent ${unsent === 1 ? "item" : "items"} will be kept for next time.`
+    ? `End this review? ${unsent} ${unsent === 1 ? "item stays" : "items stay"} saved for next time.`
     : "End this review? The waiting agent will be told to stop polling.";
   if (!window.confirm(message)) return;
   // Ship anything still sitting in the SDK's debounce windows first.
@@ -873,7 +901,8 @@ $("handoffCopy").addEventListener("click", async (event) => {
       button.textContent = "Copy prompt";
     }, 1600);
   } catch {
-    toast("Couldn't copy — select the prompt and copy it manually");
+    $("handoffCmd").parentElement.hidden = false;
+    toast("Couldn't copy. Select the prompt instead.");
   }
 });
 
@@ -885,10 +914,10 @@ const topbar = initTopbar({
   mode: "docs",
   onEnd: endReview,
   shortcuts: [
-    ["Add comment", "↵"],
+    ["Send comment", "↵"],
     ["Dismiss comment", "Esc"],
     ["Undo a delete or move", "⌘", "Z"],
-    ["Send", "⌘", "↵"],
+    ["Make changes", "⌘", "↵"],
   ],
 });
 initTheme("light");
@@ -925,7 +954,7 @@ function connect() {
     try {
       reason = JSON.parse(event.data).reason || reason;
     } catch {}
-    showEnded(reason === "window_closed" ? "This tab was away too long, so the review ended. Unsent feedback is kept; reopen the page to restore or discard it." : undefined);
+    showEnded(reason === "window_closed" ? "This tab was away for a while. Your comments are saved." : undefined);
   });
   source.addEventListener("reload", () => {
     const hadEdits = state.page ? state.page.edits.length : 0;
@@ -947,27 +976,44 @@ function connect() {
     });
   });
   source.addEventListener("agent", (event) => {
+    const was = state.agent;
     state.agent = JSON.parse(event.data).state;
     render();
+    if (state.agent === "working" && was !== "working") refresh().catch(() => {});
   });
   source.addEventListener("sessions", () => {
     topbar.refreshSessions();
   });
-  source.addEventListener("refresh", async () => {
+  const refresh = async () => {
     replacePage(state, await api(pageUrl(state.key, state.sessionId)));
     state.sent = false;
     render();
+    toFrame({ type: "eh:anchors", comments: anchored() });
+  };
+  source.addEventListener("refresh", async (event) => {
+    await refresh().catch(() => {});
+    if (!JSON.parse(event.data || "{}").reply || state.agent === "working") return;
+    answerNext();
+    if (document.body.classList.contains("collapsed")) toast("Your agent replied");
   });
+  let lost = false;
+  source.onopen = () => {
+    if (lost) refresh().catch(() => {});
+    lost = false;
+  };
   source.onerror = () => {
+    lost = true;
+    if (!finished) renderTopAgentState("lost");
     // A dropped connection reconnects on its own. A refused one (the server
     // forgot this session) never will, so open a fresh session instead.
     if (source.readyState !== EventSource.CLOSED || finished) return;
     source.close();
-    rebootstrap().then((ok) => {
+    // A reload closes the connection too, a moment before the page goes.
+    setTimeout(async () => {
       if (finished) return;
-      if (ok) connect();
-      else showEnded("This review session expired. Run human-review on this page again to reopen it.");
-    });
+      if (await rebootstrap()) connect();
+      else setTimeout(connect, 2000);
+    }, 800);
   };
 }
 
@@ -976,13 +1022,12 @@ function connect() {
 (async function start() {
   const bootstrap = await api(`/api/session/${state.sessionId}/page`).catch(() => null);
   if (!bootstrap) {
-    showEnded("This review session has ended. Run human-review on the page again to reopen it.");
+    // Another window took this one's place. Its address leads to the new one.
+    location.replace(`/s/${state.sessionId}`);
     return;
   }
   if (bootstrap.page) state.pollCommand = bootstrap.page.pollCommand;
   state.artifactToken = bootstrap.artifactToken || "";
-  const leftover = bootstrap.leftover || { comments: 0, edits: 0 };
-  state.leftover = leftover.comments + leftover.edits ? leftover : null;
   try {
     history.replaceState({ key: bootstrap.key }, "", `/s/${state.sessionId}?key=${encodeURIComponent(bootstrap.key)}`);
   } catch {}

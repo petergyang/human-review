@@ -1,18 +1,18 @@
 ---
 name: human-review
-description: Open an HTML/Markdown file, localhost page, video (.mp4/.mov/.webm), or image in the browser so the user can edit and leave anchored feedback, then send the whole batch back to you. Use when the user asks to review, edit, or comment on a file, page, video, or image in the browser.
+description: Open an HTML/Markdown file, localhost page, video (.mp4/.mov/.webm), or image in the browser so the user can edit it, talk through comments with you, and have every change made at once. Use when the user asks to review, edit, or comment on a file, page, video, or image in the browser.
 ---
 
 # human-review
 
 The user reviews your HTML, Markdown, localhost page, video, or image in a real browser,
-then sends you the whole batch at once. Stage detection is automatic:
+talks each comment through with you, then has you make every change at once. Stage detection is automatic:
 - **Docs stage:** `.html`, `.md`, or `http://localhost:...` (inline edits, block moves/deletes, anchored comments)
 - **Video stage:** `.mp4`, `.mov`, `.webm`, `.m4v` (frame-accurate scrub bar, scene bands, spots to check, timestamped notes)
 - **Photo stage:** `.png`, `.jpg`, `.webp`, `.gif`, `.avif` or a folder of images (comments pinned to a spot, and picks between options)
 
 If the `human-review` MCP server is connected, you can use `open_review`, `get_review_feedback`,
-`ack_review_feedback`, and `list_review_sessions` directly instead of shell polling.
+`reply_to_comments`, `ack_review_feedback`, and `list_review_sessions` directly instead of shell polling.
 
 Markdown files open rendered. Their quotes and edits reference the rendered text,
 and the file itself is never touched — apply every change to the Markdown source,
@@ -34,14 +34,15 @@ keeping its formatting syntax.
    npx -y human-review http://localhost:3000/wiki
    ```
 
-3. Wait for feedback. This command blocks until the user hits Send in the
-   browser, then prints their batch and exits:
+3. Wait for feedback. This command waits until the user writes to you in the
+   browser, then prints what they sent and exits:
 
    ```sh
    npx -y human-review poll path/to/file.html
    ```
 
-   The command exits only when the user clicks Send or closes the review.
+   The command exits when the user writes a comment, presses Make changes,
+   or ends the review.
    There is nothing to re-run, no interval to poll on, and no `--timeout` to
    add. It survives the local server restarting, and feedback is saved even
    if the poll dies, so nothing is ever lost. How you wait depends on your
@@ -50,40 +51,60 @@ keeping its formatting syntax.
    - **Claude Code:** run it with `run_in_background: true` and end your turn.
      Claude Code wakes you with the output the moment the command exits.
    - **Codex, Cursor, and everything else:** run it in the **foreground**,
-     inside your active turn, and stay on it until it prints `feedback` or
-     `closed`. Do not detach it or start it as a background session: nothing
+     inside your active turn, and stay on it until it prints `message`,
+     `feedback` or `closed`. Do not detach it or start it as a background session: nothing
      wakes you when a detached command finishes. While the review is active:
      - If the user sends a message, answer it as commentary and immediately
        resume the foreground poll in the same turn. Do not send a final
-       response until the poll returns `feedback` or `closed` — a final
+       response until the poll returns `closed` — a final
        response ends the turn and kills the wait.
      - If your shell tool caps command duration, pass `--timeout` a little
        under the cap and run bounded polls back to back in the same active
-       turn until one returns `feedback` or `closed`.
+       turn until one returns something else.
 
      Know the limit: this is reliable only while your turn stays active. A
-     turn that has already ended is not woken when the user hits Send; the
+     turn that has already ended is not woken when the user writes; the
      user has to message you, and you then run `status` and `poll` to pick
      the batch up. There is no integration that resumes an ended task when
      the poll exits.
 
    If it prints `{"status":"closed"}`, the review is over: the user ended it,
-   closed the tab, or never had one open (`reason` says which). Stop and do
+   closed the tab a good while ago, or never had one open (`reason` says which). Stop and do
    not start another poll. `unsent` counts feedback they left behind; if it is
-   not zero, tell the user in one line that it is kept and they can restore or
-   discard it next time. `{"status":"superseded"}` means a newer poll of
+   not zero, tell the user in one line that it is saved and comes back
+   when they open the page again. `{"status":"superseded"}` means a newer poll of
    yours owns the wait — stop this one silently. `{"status":"timeout"}` only
    appears after 12 hours; run `status` and start the wait again if the
    review is still open.
 
-4. Apply what comes back, then start the next background poll. `--ack` clears
-   the batch you just handled:
+4. **`status: "message"`: talk, don't edit.** The user is thinking out loud
+   while they review. Answer every message under its comment, then start the
+   poll again without `--ack`:
+
+   ```sh
+   npx -y human-review reply path/to/file.html c_1 "I'll cut the second sentence." c_2 "Two options: 1. ... 2. ..."
+   ```
+
+   If they ask for a change, say in a sentence or two what you will do. If
+   they ask a question or want ideas, look at the exact spot first, then offer
+   two or three short numbered options. `thread` holds what was said so far;
+   answer its last entry.
+
+5. **`status: "feedback"`: make the changes.** The user pressed Make changes.
+   Apply everything in the batch, doing what each comment's `thread` settled
+   on. Then reply under each comment with what you did, one short line each,
+   and start the next poll with `--ack`, which marks this batch done:
 
    ```sh
    npx -y human-review poll path/to/file.html --ack
    ```
 
-Repeat 3–4 until the user says they are done.
+To make clicking a comment jump to its fix, add where the fix is to the id:
+`c_1@14.2` for seconds into the new cut of a video, or
+`c_1@"a few words of the new text"` in a doc. Put `--open` right after the reply to a comment
+you left alone because it still needs the user's answer.
+
+Repeat 3–5 until the user says they are done.
 
 Not sure whether feedback is already waiting — say, at the start of a new turn
 with no poll running? This answers instantly without blocking:
@@ -92,7 +113,8 @@ with no poll running? This answers instantly without blocking:
 npx -y human-review status path/to/file.html
 ```
 
-It prints `{"status": "feedback-waiting"}` when a batch is ready for a poll,
+It prints `{"status": "feedback-waiting"}` or `{"status": "message-waiting"}`
+when something is ready for a poll,
 plus counts of unsent comments and edits still in the browser.
 
 ## What you get
@@ -119,7 +141,10 @@ One batch covers every page the user visited, grouped by file or localhost URL.
       ]
     }
   ],
-  "overall_note": "feedback not tied to any one page"
+  "overall_note": "feedback not tied to any one spot",
+  "overall_comments": [
+    { "id": "c_2", "file": "/Users/you/plan.html", "feedback": "the same feedback, with an id to reply to", "thread": [] }
+  ]
 }
 ```
 
@@ -179,8 +204,10 @@ One batch covers every page the user visited, grouped by file or localhost URL.
 - Copy any `staged_assets` files before you ack: `--ack` deletes them.
 - A batch with only an `overall_note` has an empty `pages` array.
 - Fix every page in `pages`, not just the first.
-- **Do not write a reply.** There is no chat. The user sees your work when the page
-  reloads, which happens on its own the moment you save the file.
+- **Reply under the comments, not only in chat.** The user is looking at the
+  review. A doc reloads on its own the moment you save the file. A new cut of a
+  video waits for the user's click, so render it once per batch.
+- In a video, `t_end` means the comment covers the stretch from `t` to `t_end`.
 
 ## Better edit labels (optional)
 

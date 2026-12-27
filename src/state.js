@@ -10,6 +10,7 @@ import { canonicalTarget, ensureStateDir, pageKey, realFile, stateDir, statePath
  */
 const pristineDir = () => path.join(stateDir(), "pristine");
 const pristinePath = (key) => path.join(pristineDir(), `${key}.html`);
+export const copiesDir = () => path.join(stateDir(), "copies");
 const digest = (text) => crypto.createHash("sha1").update(text).digest("hex");
 
 function readPristine(key) {
@@ -23,6 +24,14 @@ function readPristine(key) {
 function dropPristine(key) {
   try {
     fs.unlinkSync(pristinePath(key));
+  } catch {}
+}
+
+/** A dropped file is reviewed as a copy of ours, which goes when its review does. */
+function dropCopy(page) {
+  if (!page.copy || !page.file || path.dirname(path.dirname(page.file)) !== realFile(copiesDir())) return;
+  try {
+    fs.rmSync(path.dirname(page.file), { recursive: true, force: true });
   } catch {}
 }
 
@@ -178,6 +187,7 @@ export class Store {
         delete this.data.pages[key];
         delete this.data.batches[key];
         dropPristine(key);
+        dropCopy(page);
       }
     }
     for (const [key, batch] of Object.entries(this.data.batches)) {
@@ -222,6 +232,7 @@ export class Store {
       if (!fresh(page, now)) {
         delete merged.pages[key];
         dropPristine(key);
+        dropCopy(page);
       }
     }
     for (const [key, batch] of Object.entries(merged.batches)) {
@@ -374,7 +385,60 @@ export class Store {
   removeComment(key, id) {
     return this.update(key, (page) => {
       page.comments = page.comments.filter((c) => c.id !== id);
+      if (page.done) page.done = page.done.filter((c) => c.id !== id);
     });
+  }
+
+  /** A comment by id, open or done, with the page it is on. */
+  findComment(id) {
+    for (const page of Object.values(this.data.pages)) {
+      const comment = page.comments.find((c) => c.id === id) || (page.done || []).find((c) => c.id === id);
+      if (comment) return { key: page.key, comment };
+    }
+    return null;
+  }
+
+  /** Comments whose last message the agent has not answered. */
+  waitingOn(entryKey) {
+    return Object.values(this.data.pages).flatMap((page) => page.comments.filter((c) => c.waiting && (c.entry || page.key) === entryKey));
+  }
+
+  /** One more message under a comment. Writing back on a finished one reopens it. */
+  addMessage(key, id, from, text) {
+    let found = null;
+    this.update(key, (page) => {
+      const done = (page.done || []).find((c) => c.id === id);
+      if (done && from === "user") {
+        page.done = page.done.filter((c) => c !== done);
+        page.comments.push(done);
+        // The old spot is gone with the old version, so it is about the fix now.
+        if (done.fixed_t !== undefined) {
+          done.t = done.fixed_t;
+          for (const old of ["fixed_t", "t_end", "timecode", "scene", "x", "y"]) delete done[old];
+        }
+        if (done.fixed_quote) {
+          Object.assign(done, { kind: "selection", quote: done.fixed_quote, anchor: { quote: done.fixed_quote } });
+          delete done.fixed_quote;
+        }
+      }
+      found = page.comments.find((c) => c.id === id) || done || null;
+      if (!found) return;
+      found.thread = [...(found.thread || []), { from, text, at: Date.now() }];
+      delete found.keepOpen;
+      if (from === "user") Object.assign(found, { waiting: true, tries: 0 });
+      else delete found.waiting;
+    });
+    return found;
+  }
+
+  /** What the reviewer has typed but not sent, so a closed tab loses nothing. */
+  setDraft(key, draft) {
+    const page = this.page(key);
+    if (!page) return;
+    if (draft) page.draft = draft;
+    else if (page.draft) delete page.draft;
+    else return;
+    this.save();
   }
 
   /**
@@ -417,6 +481,8 @@ export class Store {
     return this.update(key, (page) => {
       page.comments = [];
       page.edits = [];
+      delete page.done;
+      delete page.draft;
       if (page.triage) page.triage = {};
       delete page.triageUpdatedAt;
       delete page.triageAckedAt;
@@ -492,7 +558,11 @@ export class Store {
   clearSent(key, ids, sentAt, checks = []) {
     return this.update(key, (page) => {
       const drop = new Set(ids);
-      page.comments = page.comments.filter((c) => !drop.has(c.id));
+      // Still being talked about: it stays open, and the next batch carries it again.
+      const finished = page.comments.filter((c) => drop.has(c.id) && !c.waiting && !c.keepOpen);
+      page.comments = page.comments.filter((c) => !finished.includes(c));
+      // The last round stays on screen as done, so the reviewer can see each fix.
+      if (finished.length) page.done = finished;
       // >= not >: an edit stamped the same millisecond as the send may not
       // have shipped — resending it is harmless, dropping it loses work.
       page.edits = typeof sentAt === "number" ? page.edits.filter((e) => (e.updatedAt || e.at || 0) >= sentAt) : [];

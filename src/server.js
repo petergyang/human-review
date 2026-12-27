@@ -2,11 +2,13 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { execFile, execFileSync } from "node:child_process";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
-import { atomicWrite, Store, resolveAsset } from "./state.js";
+import { atomicWrite, copiesDir, Store, resolveAsset } from "./state.js";
 import { injectSdk, stripSdk } from "./html-transform.js";
 import { isMarkdown, renderMarkdownPage } from "./markdown.js";
-import { canonicalTarget, ensureStateDir, localUrl, SERVER_PROTOCOL, serverPath, stateDir, targetKey } from "./paths.js";
+import { canonicalTarget, ensureStateDir, localUrl, realFile, runtimePath, SERVER_PROTOCOL, serverPath, stateDir, targetKey } from "./paths.js";
 import { detectMode, formatTimecode, listPhotoItems, MEDIA_MIME, normalizeCrop, normalizeMediaMeta, resolvePhotoAsset, serveRangeFile } from "./media.js";
 import { invocation, shellQuote } from "./setup.js";
 
@@ -39,10 +41,17 @@ const MAX_BODY = 24 * 1024 * 1024;
 const POLL_HEARTBEAT_MS = 15000;
 const WATCH_INTERVAL_MS = 400;
 const IDLE_SHUTDOWN_MS = Number(process.env.HUMAN_REVIEW_IDLE_MS || 45 * 60 * 1000);
-/** A window with no live connection this long is treated as closed for good. */
-const SESSION_TTL_MS = 30 * 60 * 1000;
-/** After a tab says it is going away, how long a reload has to come back. */
-const CLOSE_GRACE_MS = Number(process.env.HUMAN_REVIEW_CLOSE_GRACE_MS || 5000);
+/**
+ * Closing a tab does not end a review: it can be reopened, or the page can be
+ * left while the agent works. Only a tab gone this long releases the agent.
+ */
+const CLOSE_GRACE_MS = Number(process.env.HUMAN_REVIEW_CLOSE_GRACE_MS || 30 * 60 * 1000);
+/** An agent that took messages is still writing back for about this long. */
+const REPLYING_MS = 5 * 60 * 1000;
+/** How often an unanswered message is handed to the agent before giving up on it. */
+const MESSAGE_TRIES = 2;
+/** A render writes its file for a while; the new version is announced once it settles. */
+const SETTLE_MS = Number(process.env.HUMAN_REVIEW_SETTLE_MS || 1500);
 /** A session no tab ever connected to (the browser never opened) is dropped after this long. */
 const NEVER_OPENED_MS = Number(process.env.HUMAN_REVIEW_NEVER_OPENED_MS || 60 * 1000);
 /** A poll with no review open waits this long for one before giving up. */
@@ -62,6 +71,22 @@ const MAX_LOCAL_PAGE_BYTES = 24 * 1024 * 1024;
 
 const hash = (text) => crypto.createHash("sha1").update(text).digest("hex");
 const uid = (prefix) => `${prefix}_${crypto.randomBytes(6).toString("hex")}`;
+
+/** Copy a file without copying its bytes, or throw where the disk can't. */
+function cloneFile(from, to) {
+  if (process.platform !== "darwin") return fs.copyFileSync(from, to, fs.constants.COPYFILE_FICLONE_FORCE);
+  // Node has no clone on a Mac. Across disks `cp -c` would copy every byte.
+  if (fs.statSync(from).dev !== fs.statSync(path.dirname(to)).dev) throw new Error("another disk");
+  execFileSync("/bin/cp", ["-c", from, to], { stdio: "ignore" });
+}
+
+const canPick = process.platform === "darwin";
+
+/** Ask for a file with the Mac's own dialog. Empty when it is cancelled. */
+function pickFile() {
+  const script = ['-e', "tell me to activate", "-e", 'POSIX path of (choose file with prompt "Choose a file to review")'];
+  return new Promise((resolve) => execFile("osascript", script, (err, out) => resolve(err ? "" : out.trim())));
+}
 
 /** Read an HTML response with a hard size cap, since text() is unbounded. */
 async function readCapped(response, url) {
@@ -166,7 +191,8 @@ export function createServer() {
    * page firing blind cross-origin POSTs at 127.0.0.1 cannot write files.
    * The CLI reads it from server.json; the chrome page gets it injected.
    */
-  const token = crypto.randomBytes(16).toString("hex");
+  const runtime = readRuntime();
+  const token = runtime.token || crypto.randomBytes(16).toString("hex");
 
   /** Browser windows. Ephemeral — nothing durable lives here. */
   const sessions = new Map(); // sessionId -> { id, entryKey, activeKey, visited, clients:Set<res>, lastSeen }
@@ -180,7 +206,11 @@ export function createServer() {
     ])
   );
   /** Unguessable path segment for the artifact route, which the iframe cannot send a header to. */
-  const viewToken = crypto.randomBytes(8).toString("hex");
+  const viewToken = runtime.viewToken || crypto.randomBytes(8).toString("hex");
+  /** When an agent last took or answered messages, per entry page. */
+  const agentSeen = new Map();
+  /** Windows that are gone, and the page each one was on. */
+  const past = new Map(runtime.past || []);
   /** The localhost page most recently served, for proxying its app's own requests. */
   let lastUrlPageKey = null;
   const watched = new Map(); // key -> { file }
@@ -193,6 +223,28 @@ export function createServer() {
   const seen = (session) => {
     if (session) session.lastSeen = Date.now();
   };
+
+  function saveRuntime() {
+    const open = [...sessions.values()].map((s) => ({
+      id: s.id,
+      entryKey: s.entryKey,
+      activeKey: s.activeKey,
+      mode: s.mode,
+      visited: [...s.visited],
+      mediaVersion: s.mediaVersion,
+      own: s.own,
+      createdAt: s.createdAt,
+      lastSeen: s.lastSeen,
+      connected: s.clients.size > 0,
+    }));
+    try {
+      ensureStateDir();
+      atomicWrite(runtimePath(), JSON.stringify({ token, viewToken, sessions: open, past: [...past].slice(-100) }));
+      fs.chmodSync(runtimePath(), 0o600);
+    } catch {
+      // Without it a restart starts fresh; nothing the reviewer wrote is lost.
+    }
+  }
 
   // ---------------------------------------------------------------- helpers
 
@@ -222,8 +274,97 @@ export function createServer() {
     if (pending && pending.priorCleanup) return "queued";
     const set = pollers.get(entryKey);
     if (set && set.size) return "listening";
-    return pending ? "stranded" : "idle";
+    const near = Date.now() - (agentSeen.get(entryKey) || 0) < REPLYING_MS;
+    const waiting = store.waitingOn(entryKey);
+    // Between taking messages and its next poll the agent is busy, not gone.
+    if (near && waiting.some((c) => c.tries)) return "replying";
+    if (pending || waiting.length) return near ? "queued" : "stranded";
+    return "idle";
   }
+
+  /** The agent is around; look again once that stops being true. */
+  function agentHere(entryKey) {
+    agentSeen.set(entryKey, Date.now());
+    setTimeout(() => broadcastAgent(entryKey), REPLYING_MS + 50).unref();
+  }
+
+  /** The words exchanged under a comment after its first message. */
+  const threadOf = (c) => (c.thread?.length ? { thread: c.thread.map(({ from, text }) => ({ from, text })) } : {});
+  const replyCommand = (target) => `${cliInvocation} reply ${shellQuote(target)} <id> "<text>"`;
+
+  /**
+   * Messages the agent has not answered, as one payload, or null. They are a
+   * conversation: nothing is edited until the reviewer presses Make changes.
+   */
+  function takeMessages(entryKey) {
+    const waiting = store.waitingOn(entryKey).filter((c) => (c.tries || 0) < MESSAGE_TRIES);
+    if (!waiting.length) return null;
+    const entry = store.page(entryKey);
+    const target = entry.kind === "url" ? entry.url : entry.file;
+    const messages = waiting.map((c) => {
+      const { key } = store.findComment(c.id);
+      const page = store.page(key);
+      const check = checkOf(page, c);
+      return {
+        id: c.id,
+        file: page.kind === "url" ? page.url : page.file,
+        about: isOverall(c) ? "everything" : page.mode === "video" ? "this moment" : "this part",
+        ...(isOverall(c) ? {} : page.mode === "video" ? momentOf(c) : { quote: c.quote, anchor: c.anchor }),
+        ...(check ? { suggestion: check.label } : {}),
+        feedback: c.feedback,
+        ...threadOf(c),
+      };
+    });
+    for (const c of waiting) c.tries = (c.tries || 0) + 1;
+    store.save();
+    agentHere(entryKey);
+    return {
+      status: "message",
+      target,
+      messages,
+      next_step:
+        "The user is talking with you while they review. Answer every message, using the last entry in `thread` when there is one: " +
+        `\`${replyCommand(target)}\` (more <id> "<text>" pairs can follow; with MCP, call reply_to_comments). ` +
+        "Do NOT edit anything yet. If they ask for a change, say in one or two plain sentences what you will do. " +
+        "If they ask a question or want ideas, look at the exact spot first, then offer two or three short numbered options. " +
+        "The changes come later as `status: feedback`, when the user presses Make changes. " +
+        "Then run the same poll command again, without --ack, and keep waiting.",
+    };
+  }
+
+  /** Hand waiting messages to an agent that is listening right now. */
+  function deliverMessages(entryKey) {
+    const set = pollers.get(entryKey);
+    if (!batches.get(entryKey) && set?.size) {
+      const payload = takeMessages(entryKey);
+      if (payload) releasePollers(entryKey, payload);
+    }
+    broadcastAgent(entryKey);
+  }
+
+  const momentOf = (c) => ({
+    t: Number(c.t) || 0,
+    timecode: c.timecode || formatTimecode(c.t),
+    ...(c.t_end ? { t_end: c.t_end, timecode_end: formatTimecode(c.t_end) } : {}),
+    ...(c.scene ? { scene: c.scene } : {}),
+    ...(typeof c.x === "number" && typeof c.y === "number" ? { x: c.x, y: c.y } : {}),
+  });
+
+  /** Where a comment stands, in the words the browser shows. */
+  function stateOf(c, coverage, isDone) {
+    if (isDone) return "done";
+    if (c.waiting) return c.tries ? "replying" : "sent";
+    if (coverage.ids.has(c.id)) return "working";
+    return c.tries || c.thread?.length ? "open" : "new";
+  }
+
+  /** How the agent reports back on a batch, comment by comment. */
+  const reportStep = (target, example) =>
+    ` Then tell the user what you did about each comment, one short line each: \`${replyCommand(target)}\` ` +
+    `(more <id> "<text>" pairs can follow; with MCP, reply_to_comments). ${example} ` +
+    "`overall_comments` lists what `overall_note` holds, with ids: reply to those too. " +
+    "Each comment may carry a `thread`: do what it settled on, not just the first message. " +
+    "If a comment is still an open question, change nothing for it and put --open right after its reply, so it stays open.";
 
   function broadcastAgent(entryKey) {
     const state = agentState(entryKey);
@@ -273,6 +414,12 @@ export function createServer() {
   const isOverall = (c) => c.kind === "overall";
   const joinOverall = (comments, note) =>
     [...comments.filter(isOverall).map((c) => c.feedback), String(note || "").trim()].filter(Boolean).join("\n");
+
+  /** The same comments with their ids and conversations, so each can be answered. */
+  const overallComments = (comments, file) => {
+    const whole = comments.filter(isOverall).map((c) => ({ id: c.id, ...(file ? { file } : {}), feedback: c.feedback, ...threadOf(c) }));
+    return whole.length ? { overall_comments: whole } : {};
+  };
 
   /** Which suggestion a comment answers. Video comments may match by time alone. */
   const checkOf = (page, c) =>
@@ -324,7 +471,7 @@ export function createServer() {
 
   const CLOSE_REASONS = {
     ended: "The user ended this review from the browser.",
-    window_closed: "The user closed the review tab without sending.",
+    window_closed: "The review tab has been closed for a while.",
     no_review_open: "No review is open for this target in the browser.",
   };
 
@@ -338,7 +485,7 @@ export function createServer() {
       next_step:
         `${CLOSE_REASONS[reason] || CLOSE_REASONS.ended} Stop waiting — do not run the poll command again. ` +
         (left
-          ? `${left} unsent ${left === 1 ? "item was" : "items were"} left behind; they are kept and the user can restore or discard them the next time this target is reviewed. Tell the user in one line, then stop.`
+          ? `${left} unsent ${left === 1 ? "item was" : "items were"} left behind. They are saved, and opening this target again brings everything back. Tell the user in one line, then stop.`
           : "Nothing was left unsent. Tell the user the review closed, then stop."),
     };
   }
@@ -363,9 +510,14 @@ export function createServer() {
     if (!page || page.kind === "url") return;
     if (page.mode === "video") {
       watched.set(key, { file: page.file });
+      let settle = null;
       fs.watchFile(page.file, { interval: WATCH_INTERVAL_MS }, (curr, prev) => {
-        if (!curr.mtimeMs || curr.mtimeMs === prev.mtimeMs) return;
-        for (const session of sessionsForKey(key)) emit(session, "reload", { key, version: curr.mtimeMs });
+        if (!curr.mtimeMs || (curr.mtimeMs === prev.mtimeMs && curr.size === prev.size)) return;
+        clearTimeout(settle);
+        settle = setTimeout(() => {
+          for (const session of sessionsForKey(key)) emit(session, "reload", { key, version: versionOf(page.file) });
+        }, SETTLE_MS);
+        settle.unref();
       });
       return;
     }
@@ -388,6 +540,47 @@ export function createServer() {
       store.setPristine(key, html, { keepEdits: isMarkdown(page.file) || !!store.page(key)?.dynamic });
       for (const session of sessionsForKey(key)) emit(session, "reload", { key });
     });
+  }
+
+  // ------------------------------------------------------ the cut on screen
+
+  const versionOf = (file) => {
+    try {
+      return Math.round(fs.statSync(file).mtimeMs);
+    } catch {
+      return 0;
+    }
+  };
+  const heldFile = (key, version) => path.join(stateDir(), "versions", `${key}-${version}`);
+
+  /**
+   * Keep the cut a window is showing while the agent renders over the file, so
+   * the reviewer can finish watching and load the new one when ready. Only
+   * where the disk can clone a file, which costs no time and no space.
+   * Elsewhere the window loads a new cut as soon as it is there.
+   */
+  function holdVersion(session, page) {
+    const version = versionOf(page.file);
+    session.mediaVersion = version;
+    const held = heldFile(page.key, version);
+    try {
+      fs.mkdirSync(path.dirname(held), { recursive: true });
+      if (!fs.existsSync(held)) cloneFile(page.file, held);
+      // Written to while it was being cloned: not the version it claims to be.
+      if (versionOf(page.file) !== version) fs.rmSync(held, { force: true });
+    } catch {
+      fs.rmSync(held, { force: true });
+    }
+    dropVersions();
+  }
+
+  /** Forget the cuts no window shows any more. */
+  function dropVersions() {
+    const dir = path.join(stateDir(), "versions");
+    const shown = new Set([...sessions.values()].filter((s) => s.mediaVersion).map((s) => path.basename(heldFile(s.activeKey, s.mediaVersion))));
+    try {
+      for (const name of fs.readdirSync(dir)) if (!shown.has(name)) fs.rmSync(path.join(dir, name), { force: true });
+    } catch {}
   }
 
   function writePage(key, html) {
@@ -464,6 +657,7 @@ export function createServer() {
           quote: c.quote,
           anchor: c.anchor,
           feedback: c.feedback,
+          ...threadOf(c),
         })),
         edits: edits.map((e) => ({
           label: e.label,
@@ -539,12 +733,10 @@ export function createServer() {
           .sort((a, b) => (Number(a.t) || 0) - (Number(b.t) || 0))
           .map((c) => ({
             id: c.id,
-            t: Number(c.t) || 0,
-            timecode: c.timecode || formatTimecode(c.t),
-            ...(c.scene ? { scene: c.scene } : {}),
-            ...(typeof c.x === "number" && typeof c.y === "number" ? { x: c.x, y: c.y } : {}),
+            ...momentOf(c),
             ...(checkOf(entryPage, c) ? { suggestion: checkOf(entryPage, c).label } : {}),
             feedback: c.feedback,
+            ...threadOf(c),
           }));
         const approved = !!approve && mapped.length === 0 && !trimmedNote;
         batch = {
@@ -555,6 +747,7 @@ export function createServer() {
           comments: mapped,
           ...(answered.length ? { checks: answered } : {}),
           overall_note: trimmedNote,
+          ...overallComments(comments),
           pages: [
             {
               kind: "video",
@@ -567,7 +760,9 @@ export function createServer() {
           sent_at: new Date(sentAt).toISOString(),
           next_step: approved
             ? "The reviewer approved this video cut with no notes. Acknowledge this batch and confirm you are done."
-            : "Apply these timestamped video notes to the edit or project (in `checks`, only `commented` points need work; `x` and `y` mark the spot on the frame at `t`, as 0..1 from the top-left), render the next draft to the same path if applicable, then acknowledge this batch (`--ack` or `ack_review_feedback`) and wait for the next pass.",
+            : "Apply these timestamped video notes to the edit or project (in `checks`, only `commented` points need work; `x` and `y` mark the spot on the frame at `t`, as 0..1 from the top-left; `t_end` means the comment covers `t` to `t_end`). Render once, to the same path if applicable; the user keeps watching the old cut until they load the new one." +
+              reportStep(entryPage.file, "If a spot sits at another time in the new cut, write <id>@<seconds> so clicking the comment jumps there.") +
+              " Finally acknowledge this batch (`--ack` or `ack_review_feedback`) and wait for the next pass.",
         };
       } else {
         const items = listPhotoItems(entryPage.file);
@@ -639,11 +834,7 @@ export function createServer() {
           },
         ],
       };
-      batches.set(session.entryKey, record);
-      record.delivered = deliver(session.entryKey, batch);
-      store.setBatch(session.entryKey, record);
-      broadcastAgent(session.entryKey);
-      return { ok: true };
+      return ship(session.entryKey, record);
     }
 
     const pages = collectPages(session, already);
@@ -666,6 +857,9 @@ export function createServer() {
         edits,
       })),
       overall_note: overallNote,
+      ...(pages.some((p) => p.overall.length)
+        ? { overall_comments: pages.flatMap((p) => overallComments(p.overall, p.file).overall_comments || []) }
+        : {}),
       sent_at: new Date().toISOString(),
       next_step:
         "Apply this feedback. Each entry in `pages` names the reviewed file or localhost URL. Items under `edits` are " +
@@ -689,8 +883,9 @@ export function createServer() {
             "When an edit includes `staged_assets`, copy each local image into the app's appropriate asset folder, replace its " +
             "temporary preview URL in `after_html`, and preserve the image at the user's insertion point. "
           : "") +
-        "When every page is updated, run the same poll command again with --ack to clear this " +
-        "batch and wait for more.",
+        "Do this for every page." +
+        reportStep(entryPage?.kind === "url" ? entryPage.url : entryPage?.file || "<target>", "Write <id>@\"a few words of the new text\" so clicking the comment jumps to the fix.") +
+        " Then run the same poll command again with --ack to clear this batch and wait for more.",
     };
 
     const record = {
@@ -704,10 +899,20 @@ export function createServer() {
         sentAt: Date.now(),
       })),
     };
-    batches.set(session.entryKey, record);
-    record.delivered = deliver(session.entryKey, batch);
-    store.setBatch(session.entryKey, record);
-    broadcastAgent(session.entryKey);
+    return ship(session.entryKey, record);
+  }
+
+  function ship(entryKey, record) {
+    // What the batch carries no longer needs an answer first.
+    const carried = new Set(record.cleanup.flatMap((entry) => entry.ids));
+    for (const c of store.waitingOn(entryKey)) if (carried.has(c.id)) delete c.waiting;
+    for (const { key, ids } of record.cleanup) {
+      for (const c of store.page(key)?.comments || []) if (ids.includes(c.id)) delete c.keepOpen;
+    }
+    batches.set(entryKey, record);
+    record.delivered = deliver(entryKey, record.batch);
+    store.setBatch(entryKey, record);
+    broadcastAgent(entryKey);
     return { ok: true };
   }
 
@@ -762,9 +967,49 @@ export function createServer() {
    * released with a clear "stop" answer instead of waiting forever. Unsent
    * feedback stays in the store; the next open offers to restore or discard it.
    */
+  /** A new window on a page: what `human-review <target>` and Reopen both do. */
+  function openWindow(page, mode, own = false) {
+    if (page.file?.startsWith(`${realFile(copiesDir())}${path.sep}`)) page.copy = true;
+    watchPage(page.key);
+    const id = uid("s");
+    // A closed tab's window lives on for a while; this one takes its place.
+    for (const old of sessionsForEntry(page.key)) {
+      if (old.clients.size || !old.everConnected) continue;
+      clearTimeout(old.awayTimer);
+      sessions.delete(old.id);
+      past.set(old.id, old.entryKey);
+    }
+    // What an earlier review left on the page, which simply comes back.
+    const leftover = { comments: page.comments.length, edits: page.edits.length };
+    sessions.set(id, {
+      id,
+      entryKey: page.key,
+      activeKey: page.key,
+      mode,
+      visited: new Set([page.key]),
+      clients: new Set(),
+      lastSeen: Date.now(),
+      createdAt: Date.now(),
+      everConnected: false,
+      leftover,
+      own,
+      awayTimer: null,
+    });
+    if (mode === "video") holdVersion(sessions.get(id), page);
+    saveRuntime();
+    // A poll that was about to give up for lack of a review has one now.
+    for (const poller of pollers.get(page.key) || []) clearTimeout(poller.graceTimer);
+    broadcastAgent(page.key);
+    broadcastSessions();
+    return { id, leftover };
+  }
+
   function endSession(session, reason = "ended") {
     clearTimeout(session.awayTimer);
     sessions.delete(session.id);
+    past.set(session.id, session.entryKey);
+    saveRuntime();
+    dropVersions();
     for (const res of session.clients) {
       res.write(`event: ended\ndata: ${JSON.stringify({ reason })}\n\n`);
       res.end();
@@ -780,8 +1025,8 @@ export function createServer() {
   }
 
   /**
-   * The tab said it is unloading. A reload reconnects within moments; a real
-   * close never does, and then the review ends and the waiting agent is freed.
+   * The tab said it is unloading. The review stays open for a good while, so
+   * a reload, a reopened tab, or a second look finds everything where it was.
    */
   function scheduleAway(session) {
     clearTimeout(session.awayTimer);
@@ -882,7 +1127,11 @@ export function createServer() {
       filename: page.kind === "url" ? new URL(page.url).pathname || page.url : path.basename(page.file),
       markdown: mode === "docs" && page.kind !== "url" && isMarkdown(page.file),
       feedbackOnly: page.kind === "url" || mode !== "docs",
-      comments: page.comments.map((c) => ({ ...c, sent: coverage.ids.has(c.id) })),
+      comments: page.comments.map((c) => ({ ...c, sent: coverage.ids.has(c.id), state: stateOf(c, coverage) })),
+      done: (page.done || []).map((c) => ({ ...c, state: "done" })),
+      draft: page.draft || null,
+      ...(page.copy ? { copy: true } : {}),
+      ...(session?.own ? { own: true } : {}),
       edits: page.edits.map((e) => ({ ...e, sent: isSentEdit(e, coverage) })),
       unsent: {
         comments: page.comments.filter((c) => !coverage.ids.has(c.id)).length,
@@ -892,13 +1141,13 @@ export function createServer() {
       pollCommand: `${cliInvocation} poll ${shellQuote(pollTarget)}`,
     };
     if (mode === "video") {
-      let version = 0;
-      try {
-        version = Math.round(fs.statSync(page.file).mtimeMs);
-      } catch {}
+      const version = versionOf(page.file);
       base.checkMarks = page.checkMarks || {};
       base.mediaUrl = `/media/${viewToken}/${page.key}`;
-      base.mediaVersion = version;
+      base.mediaVersion = session?.mediaVersion || version;
+      // The file moved on and the old cut is still here: loading it can wait.
+      base.newVersion = base.mediaVersion !== version;
+      base.held = fs.existsSync(heldFile(key, base.mediaVersion));
       base.folder = path.basename(path.dirname(page.file));
       base.meta = page.meta || {};
     } else if (mode === "photo") {
@@ -928,6 +1177,7 @@ export function createServer() {
     "/suggestions.js": ["suggestions.js", CORS],
     "/chrome.js": ["chrome-client.js", CORS],
     "/chrome-session.js": ["chrome-session.js", CORS],
+    "/start.js": ["start.js", CORS],
     "/video-stage.js": ["video-stage.js", CORS],
     "/photo-stage.js": ["photo-stage.js", CORS],
     "/sdk.js": ["sdk.js", CORS],
@@ -999,6 +1249,7 @@ export function createServer() {
         route.startsWith("/artifact/") ||
         route.startsWith("/media/") ||
         route.startsWith("/s/") ||
+        route.startsWith("/start/") ||
         route.startsWith("/events/");
       if (!ours && !req.headers["x-human-review-token"]) {
         const appPage = appPageFor(req);
@@ -1048,28 +1299,7 @@ export function createServer() {
         } else {
           page = openFile(target.value);
         }
-        watchPage(page.key);
-        const id = uid("s");
-        // Feedback already on the page is from an earlier review that ended
-        // without a Send; the browser offers to restore or discard it.
-        const leftover = { comments: page.comments.length, edits: page.edits.length };
-        sessions.set(id, {
-          id,
-          entryKey: page.key,
-          activeKey: page.key,
-          mode,
-          visited: new Set([page.key]),
-          clients: new Set(),
-          lastSeen: Date.now(),
-          createdAt: Date.now(),
-          everConnected: false,
-          leftover,
-          awayTimer: null,
-        });
-        // A poll that was about to give up for lack of a review has one now.
-        for (const poller of pollers.get(page.key) || []) clearTimeout(poller.graceTimer);
-        broadcastAgent(page.key);
-        broadcastSessions();
+        const { id, leftover } = openWindow(page, mode, !!body.own);
         return json(res, 200, { sessionId: id, key: page.key, mode, path: `/s/${id}`, artifactToken: viewToken, leftover });
       }
 
@@ -1114,11 +1344,97 @@ export function createServer() {
         return json(res, 200, { ok: true, acknowledged });
       }
 
+      // --- the start screen: open a file without an agent
+      if (route === "/api/start" && req.method === "POST") return json(res, 200, { path: `/start/${viewToken}` });
+
+      if (route === `/start/${viewToken}`) {
+        const shell = fs.readFileSync(path.join(here, "start.html"), "utf8");
+        res.writeHead(200, { "content-type": MIME[".html"], "cache-control": "no-store" });
+        return res.end(shell.replace("__TOKEN__", token));
+      }
+
+      if (route === "/api/recent" && req.method === "GET") {
+        const recent = Object.values(store.data.pages)
+          .filter((page) => page.kind === "url" || fs.existsSync(page.file))
+          .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+          .slice(0, 8)
+          .map((page) => ({
+            target: page.kind === "url" ? page.url : page.file,
+            name: page.kind === "url" ? page.url.replace(/^https?:\/\//, "") : path.basename(page.file),
+            folder: page.kind === "url" || page.copy ? "" : path.basename(path.dirname(page.file)),
+            mode: page.mode || "docs",
+            comments: page.comments.length,
+            ...(page.copy ? { copy: true } : {}),
+          }));
+        return json(res, 200, { recent, picker: canPick });
+      }
+
+      // The Mac's own file dialog, because a browser never says where a file is.
+      if (route === "/api/pick" && req.method === "POST") {
+        if (!canPick) return json(res, 400, { error: "There is no file dialog here. Paste the path instead." });
+        return json(res, 200, { target: await pickFile() });
+      }
+
+      // A dropped file arrives as its contents only, so the review is of a copy.
+      if (route === "/api/copy" && req.method === "POST") {
+        const name = path.basename(String(url.searchParams.get("name") || "")).replace(/[\\/:*?"<>|\u0000-\u001f]/g, "-");
+        if (!/\.(html?|md|markdown)$/i.test(name) && !MEDIA_MIME[path.extname(name).toLowerCase()]) {
+          return json(res, 400, { error: "Human Review opens HTML, Markdown, videos and images." });
+        }
+        const dir = path.join(copiesDir(), uid("f"));
+        fs.mkdirSync(dir, { recursive: true });
+        const file = path.join(dir, name);
+        try {
+          await pipeline(req, fs.createWriteStream(file, { flags: "wx" }));
+        } catch (err) {
+          fs.rmSync(dir, { recursive: true, force: true });
+          throw err;
+        }
+        return json(res, 200, { target: file });
+      }
+
+      // --- the agent answers comments, while talking or after making the changes
+      if (route === "/api/reply" && req.method === "POST") {
+        const body = await readBody(req);
+        const unknown = [];
+        const entries = new Set([targetKey(String(body.target || ""))]);
+        let saved = 0;
+        for (const reply of Array.isArray(body.replies) ? body.replies : []) {
+          const text = String(reply?.text || "").trim();
+          const found = text && store.findComment(String(reply.id));
+          if (!found) {
+            unknown.push(String(reply?.id));
+            continue;
+          }
+          const comment = store.addMessage(found.key, found.comment.id, "agent", text);
+          if (reply.t !== undefined && Number(reply.t) >= 0) comment.fixed_t = Number(Number(reply.t).toFixed(3));
+          if (reply.quote) comment.fixed_quote = String(reply.quote);
+          if (body.open || reply.open) comment.keepOpen = true;
+          entries.add(comment.entry || found.key);
+          saved += 1;
+        }
+        if (!saved) return json(res, 400, { error: unknown.length ? `No comment with this id: ${unknown.join(", ")}` : "replies must be a list of { id, text }" });
+        store.save();
+        for (const entryKey of entries) {
+          agentHere(entryKey);
+          for (const session of sessionsForEntry(entryKey)) emit(session, "refresh", { reply: true });
+          broadcastAgent(entryKey);
+        }
+        return json(res, 200, { ok: true, replied: saved, ...(unknown.length ? { unknown } : {}), next_step: "If you were answering messages, run the poll command again without --ack. If you just finished a batch, run it with --ack." });
+      }
+
       // --- the chrome page (dispatches to Docs, Video, or Photo stage)
       if (route.startsWith("/s/")) {
         const id = route.slice(3);
         const session = sessions.get(id);
         if (!session) {
+          // An old address, from a reopened tab or the browser's history: the
+          // page is still known, so go back into the review instead of a dead end.
+          const old = store.page(past.get(id));
+          if (old && (old.kind === "url" || fs.existsSync(old.file))) {
+            res.writeHead(302, { location: `/s/${openWindow(old, old.mode || "docs").id}`, "cache-control": "no-store" });
+            return res.end();
+          }
           res.writeHead(404, { "content-type": "text/plain" });
           return res.end("This review session has ended. Run human-review <target> again.");
         }
@@ -1146,7 +1462,8 @@ export function createServer() {
             res.writeHead(404, { "content-type": "text/plain" });
             return res.end("Not found");
           }
-          return serveRangeFile(req, res, page.file);
+          const held = heldFile(key, Math.round(Number(url.searchParams.get("v")) || 0));
+          return serveRangeFile(req, res, fs.existsSync(held) ? held : page.file);
         }
         const asset = resolvePhotoAsset(page.file, tail || path.basename(page.file));
         if (!asset) {
@@ -1229,9 +1546,10 @@ export function createServer() {
         const pending = batches.get(entryKey) || store.batchFromDisk(entryKey);
         const listening = (pollers.get(entryKey) || new Set()).size > 0;
         const reviewOpen = sessionsForEntry(entryKey).length > 0;
+        const messages = store.waitingOn(entryKey).some((c) => (c.tries || 0) < MESSAGE_TRIES);
         return json(res, 200, {
-          status: pending ? "feedback-waiting" : "idle",
-          feedback_waiting: !!pending,
+          status: pending ? "feedback-waiting" : messages ? "message-waiting" : "idle",
+          feedback_waiting: !!pending || messages,
           agent_listening: listening,
           review_open: reviewOpen,
           server_running: true,
@@ -1243,6 +1561,7 @@ export function createServer() {
       const pageMatch = route.match(/^\/api\/page\/([a-f0-9]+)(?:\/(\w+))?(?:\/(.+))?$/);
       if (pageMatch) {
         const [, key, action, tail] = pageMatch;
+        const viewer = sessions.get(req.headers["x-human-review-session"]);
         if (!store.page(key)) return json(res, 404, { error: "unknown page" });
 
         if (!action && req.method === "GET") {
@@ -1272,7 +1591,7 @@ export function createServer() {
           return json(res, 200, { html: clean, hash: hash(clean) });
         }
 
-        if (action === "comment" && req.method === "POST") {
+        if (action === "comment" && req.method === "POST" && !tail) {
           const body = await readBody(req);
           const page = store.page(key);
           const allowedKind = ["element", "selection", "timestamp", "pin", "overall"].includes(body.kind) ? body.kind : "selection";
@@ -1300,6 +1619,7 @@ export function createServer() {
             comment.kind = "timestamp";
             comment.t = Number(t.toFixed(3));
             comment.timecode = String(body.timecode || formatTimecode(t));
+            if (Number(body.t_end) > t) comment.t_end = Number(Number(body.t_end).toFixed(3));
             placePin();
             if (body.scene) comment.scene = String(body.scene);
             if (!comment.quote) comment.quote = comment.timecode;
@@ -1315,9 +1635,12 @@ export function createServer() {
             if (!comment.quote) comment.quote = comment.timecode ? `${comment.file} @ ${comment.timecode}` : comment.file;
           }
           if (!comment.feedback) return json(res, 400, { error: "empty feedback" });
+          const asker = body.ask ? sessions.get(body.sessionId) : null;
+          if (asker) Object.assign(comment, { entry: asker.entryKey, waiting: true });
           store.addComment(key, comment);
           if (check) store.setCheck(key, check.id, "");
-          return json(res, 200, { comment, page: pageState(key) });
+          if (asker) deliverMessages(asker.entryKey);
+          return json(res, 200, { comment, page: pageState(key, viewer) });
         }
 
         if (action === "triage" && req.method === "POST") {
@@ -1334,7 +1657,7 @@ export function createServer() {
             return json(res, 404, { error: `unknown photo: ${file}` });
           }
           store.setTriage(key, file, decision);
-          return json(res, 200, { page: pageState(key) });
+          return json(res, 200, { page: pageState(key, viewer) });
         }
 
         if (action === "check" && req.method === "POST") {
@@ -1345,16 +1668,49 @@ export function createServer() {
             const crop = body.crop && normalizeCrop(body.crop);
             if (!check.crop || (body.crop && !crop)) return json(res, 400, { error: "invalid crop" });
             store.setCrop(key, check.id, crop);
-            return json(res, 200, { page: pageState(key) });
+            return json(res, 200, { page: pageState(key, viewer) });
           }
           if (!["ok", ""].includes(body.decision)) return json(res, 400, { error: "decision must be ok or empty" });
           store.setCheck(key, check.id, body.decision);
-          return json(res, 200, { page: pageState(key) });
+          return json(res, 200, { page: pageState(key, viewer) });
+        }
+
+        // --- write back under a comment
+        if (action === "comment" && req.method === "POST" && tail) {
+          const body = await readBody(req);
+          const text = String(body.reply || "").trim();
+          if (!text) return json(res, 400, { error: "empty reply" });
+          const session = sessions.get(body.sessionId);
+          const comment = store.addMessage(key, tail, "user", text);
+          if (!comment) return json(res, 404, { error: "unknown comment" });
+          comment.entry = session?.entryKey || comment.entry || key;
+          if (body.ask === false) delete comment.waiting;
+          store.save();
+          deliverMessages(comment.entry);
+          return json(res, 200, { comment, page: pageState(key, session) });
+        }
+
+        // --- keep what is typed but not sent
+        if (action === "draft" && req.method === "POST") {
+          const body = await readBody(req);
+          const text = String(body.text || "").slice(0, EDIT_TEXT_CAP);
+          store.setDraft(key, text.trim() ? { text, about: body.about || null } : null);
+          return json(res, 200, { ok: true });
+        }
+
+        // --- show the newest cut in this window
+        if (action === "load" && req.method === "POST") {
+          const session = sessions.get((await readBody(req)).sessionId);
+          if (!session) return json(res, 404, { error: "unknown session" });
+          holdVersion(session, store.page(key));
+          saveRuntime();
+          return json(res, 200, { page: pageState(key, session) });
         }
 
         if (action === "comment" && req.method === "DELETE") {
           store.removeComment(key, tail);
-          return json(res, 200, { page: pageState(key) });
+          for (const session of sessionsForKey(key)) broadcastAgent(session.entryKey);
+          return json(res, 200, { page: pageState(key, viewer) });
         }
 
         if (action === "comment" && req.method === "PATCH" && tail) {
@@ -1374,20 +1730,20 @@ export function createServer() {
             for (const page of record.batch.pages || []) {
               for (const comment of page.comments || []) if (comment.id === tail) comment.feedback = feedback;
             }
-            for (const comment of record.batch.comments || []) {
+            for (const comment of [...(record.batch.comments || []), ...(record.batch.overall_comments || [])]) {
               if (comment.id === tail) comment.feedback = feedback;
             }
             store.setBatch(entryKey, record);
-            return json(res, 200, { delivery: "updated-pending", page: pageState(key) });
+            return json(res, 200, { delivery: "updated-pending", page: pageState(key, viewer) });
           }
           if (carrying) {
             // The agent already has the old wording. Retire that id so the
             // ack does not clear the rewrite; it ships with the next Send.
             if (!store.updateComment(key, tail, feedback, { newId: uid("c") })) return json(res, 404, { error: "unknown comment" });
-            return json(res, 200, { delivery: "resend", page: pageState(key) });
+            return json(res, 200, { delivery: "resend", page: pageState(key, viewer) });
           }
           if (!store.updateComment(key, tail, feedback)) return json(res, 404, { error: "unknown comment" });
-          return json(res, 200, { delivery: "unsent", page: pageState(key) });
+          return json(res, 200, { delivery: "unsent", page: pageState(key, viewer) });
         }
 
         if (action === "edit" && req.method === "POST") {
@@ -1427,7 +1783,7 @@ export function createServer() {
             ...(truncated ? { truncated: true } : {}),
           };
           store.addEdit(key, label, kind, ...fields, extra);
-          return json(res, 200, { page: pageState(key) });
+          return json(res, 200, { page: pageState(key, viewer) });
         }
 
         // Undo of a delete or move: the block is back where it was.
@@ -1435,14 +1791,14 @@ export function createServer() {
           const body = await readBody(req);
           const kind = ["deleted", "moved", "inserted"].includes(body.kind) ? body.kind : "edited";
           store.removeEdit(key, String(body.label || ""), kind);
-          return json(res, 200, { page: pageState(key) });
+          return json(res, 200, { page: pageState(key, viewer) });
         }
 
         // The SDK found the page renders itself; its edits are feedback only.
         if (action === "mode" && req.method === "POST") {
           const body = await readBody(req);
           store.setDynamic(key, !!body.dynamic);
-          return json(res, 200, { page: pageState(key) });
+          return json(res, 200, { page: pageState(key, viewer) });
         }
 
         // Leftover feedback from an earlier review the user chose not to keep.
@@ -1527,14 +1883,14 @@ export function createServer() {
           writePage(key, page.pristine);
           store.clearEdits(key);
           for (const session of sessionsForKey(key)) emit(session, "reload", { key });
-          return json(res, 200, { page: pageState(key) });
+          return json(res, 200, { page: pageState(key, viewer) });
         }
 
         if (action === "send" && req.method === "POST") {
           const body = await readBody(req);
           const result = sendBatch(body.sessionId, body.note, { approve: !!body.approve });
           if (result.error) return json(res, 400, result);
-          return json(res, 200, { ok: true, page: pageState(key) });
+          return json(res, 200, { ok: true, page: pageState(key, viewer) });
         }
       }
 
@@ -1562,6 +1918,8 @@ export function createServer() {
         const session = sessions.get(bootMatch[1]);
         if (!session) return json(res, 404, { error: "unknown session" });
         seen(session);
+        // A freshly loaded tab starts on the newest cut.
+        if (store.page(session.activeKey)?.mode === "video") holdVersion(session, store.page(session.activeKey));
         return json(res, 200, {
           key: session.activeKey,
           page: pageState(session.activeKey, session),
@@ -1581,6 +1939,7 @@ export function createServer() {
         if (!store.page(body.key)) return json(res, 404, { error: "unknown page" });
         session.activeKey = body.key;
         session.visited.add(body.key);
+        saveRuntime();
         return json(res, 200, { key: body.key });
       }
 
@@ -1601,6 +1960,7 @@ export function createServer() {
           const page = store.openUrl(target.value);
           session.activeKey = page.key;
           session.visited.add(page.key);
+          saveRuntime();
           return json(res, 200, { key: page.key, page: pageState(page.key) });
         }
         const targetFile = resolveAsset(from.file, String(body.href || "").split(/[?#]/)[0]);
@@ -1611,6 +1971,7 @@ export function createServer() {
         watchPage(page.key);
         session.activeKey = page.key;
         session.visited.add(page.key);
+        saveRuntime();
         return json(res, 200, { key: page.key, page: pageState(page.key) });
       }
 
@@ -1633,12 +1994,14 @@ export function createServer() {
         session.everConnected = true;
         session.clients.add(res);
         seen(session);
+        saveRuntime();
         emit(session, "agent", { state: agentState(session.entryKey) });
         const beat = setInterval(() => res.write(": beat\n\n"), POLL_HEARTBEAT_MS);
         req.on("close", () => {
           clearInterval(beat);
           session.clients.delete(res);
           seen(session);
+          if (sessions.has(session.id)) saveRuntime();
         });
         return undefined;
       }
@@ -1658,6 +2021,12 @@ export function createServer() {
           store.markDelivered(entryKey);
           broadcastAgent(entryKey);
           return json(res, 200, pending.batch);
+        }
+        const messages = takeMessages(entryKey);
+        if (messages) {
+          json(res, 200, messages);
+          for (const session of sessionsForEntry(entryKey)) emit(session, "refresh", {});
+          return broadcastAgent(entryKey);
         }
 
         res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
@@ -1701,13 +2070,33 @@ export function createServer() {
     }
   });
 
+  // Windows that were open when the last server stopped. Their tabs reconnect
+  // to the same address on their own and carry on as if nothing happened.
+  for (const saved of runtime.sessions || []) {
+    if (!store.page(saved.entryKey) || !store.page(saved.activeKey)) continue;
+    if (!saved.connected && Date.now() - saved.lastSeen > CLOSE_GRACE_MS) {
+      past.set(saved.id, saved.entryKey);
+      continue;
+    }
+    sessions.set(saved.id, {
+      ...saved,
+      visited: new Set(saved.visited),
+      clients: new Set(),
+      lastSeen: Date.now(),
+      everConnected: true,
+      awayTimer: null,
+    });
+    for (const key of saved.visited) watchPage(key);
+  }
+  dropVersions();
+
   const sweep = setInterval(() => {
     const now = Date.now();
 
     // A window with no SSE client for a while is gone for good — a crash, a
     // laptop that never woke — so the review ends and any waiting agent is freed.
     for (const session of [...sessions.values()]) {
-      if (session.clients.size === 0 && now - session.lastSeen > SESSION_TTL_MS) endSession(session, "window_closed");
+      if (session.clients.size === 0 && now - session.lastSeen > CLOSE_GRACE_MS) endSession(session, "window_closed");
       // Opened by the CLI but no browser ever showed up: nothing to wait for.
       else if (!session.everConnected && session.clients.size === 0 && now - (session.createdAt || 0) > NEVER_OPENED_MS) endSession(session, "window_closed");
     }
@@ -1731,6 +2120,7 @@ export function createServer() {
 
   const dispose = () => {
     clearInterval(sweep);
+    for (const session of sessions.values()) for (const res of session.clients) res.end();
     for (const entry of watched.values()) fs.unwatchFile(entry.file);
     watched.clear();
     server.close();
@@ -1775,6 +2165,19 @@ const lockPath = () => path.join(stateDir(), "server.lock");
 let holdsLock = false;
 
 /**
+ * Ask an older server to leave after an update. Only one that answers /health
+ * with its own pid is ours to stop. Waiting polls reconnect to the new one.
+ */
+async function retire(saved) {
+  const health = await probeHealth(saved.port);
+  if (!health || health.pid !== saved.pid) return;
+  try {
+    process.kill(saved.pid, "SIGTERM");
+  } catch {}
+  for (let i = 0; i < 30 && pidAlive(saved.pid); i += 1) await sleep(100);
+}
+
+/**
  * Exactly one review server per state directory. Two CLIs racing to start
  * one would otherwise each spawn a server, and the browser tab would post
  * to one while the agent polls the other, with feedback stranded between.
@@ -1801,7 +2204,11 @@ async function claimServerSlot() {
         // stale and never got as far as announcing itself.
         await sleep(300);
         const saved = readServerRecord();
-        if (saved && saved.pid === holder) return { proceed: false };
+        if (saved && saved.pid === holder) {
+          if (!(saved.protocol < SERVER_PROTOCOL)) return { proceed: false };
+          await retire(saved);
+          continue;
+        }
         if (attempt < 2) continue;
         return { proceed: false };
       }
@@ -1815,17 +2222,20 @@ async function claimServerSlot() {
   const saved = readServerRecord();
   if (saved && saved.pid && saved.pid !== process.pid) {
     const health = await probeHealth(saved.port);
-    if (health && health.pid === saved.pid) {
-      if (saved.protocol === SERVER_PROTOCOL) return { proceed: false };
-      // An older server: it answered /health with its own pid, so this is
-      // ours to replace. Waiting polls reconnect to the new one on their own.
-      try {
-        process.kill(saved.pid, "SIGTERM");
-      } catch {}
-      for (let i = 0; i < 30 && (await probeHealth(saved.port)); i += 1) await sleep(100);
-    }
+    if (health && health.pid === saved.pid && saved.protocol === SERVER_PROTOCOL) return { proceed: false };
+    await retire(saved);
   }
   return { proceed: true };
+}
+
+/** What the last server left for this one: its secrets and open windows. */
+function readRuntime() {
+  try {
+    const saved = JSON.parse(fs.readFileSync(runtimePath(), "utf8"));
+    return saved && typeof saved === "object" ? saved : {};
+  } catch {
+    return {};
+  }
 }
 
 function releaseServerSlot() {
@@ -1856,11 +2266,18 @@ export async function start(port = 0) {
   const { server, store, token, dispose } = createServer();
   return new Promise((resolve, reject) => {
     // Without this, a busy HUMAN_REVIEW_PORT dies as an uncaught exception.
-    server.once("error", (err) => {
+    // The last server's port, so tabs that are still open find this one.
+    const last = port ? 0 : Number(readServerRecord()?.port) || 0;
+    server.on("error", (err) => {
+      if (last && !server.listening && err.code === "EADDRINUSE" && !retried) {
+        retried = true;
+        return server.listen(0, "127.0.0.1");
+      }
       console.error(`human-review server could not listen on port ${port}: ${err.message}`);
       reject(err);
     });
-    server.listen(port, "127.0.0.1", () => {
+    let retried = false;
+    server.once("listening", () => {
       const actual = server.address().port;
       ensureStateDir();
       fs.writeFileSync(serverPath(), JSON.stringify({ port: actual, pid: process.pid, token, protocol: SERVER_PROTOCOL }));
@@ -1871,5 +2288,6 @@ export async function start(port = 0) {
       }
       resolve({ server, store, port: actual, token, dispose });
     });
+    server.listen(port || last, "127.0.0.1");
   });
 }

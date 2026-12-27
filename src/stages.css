@@ -14,6 +14,9 @@
 .viewer.zoomed::-webkit-scrollbar { display: none; }
 .viewer.zoomed .surface > img { border-radius: 0; }
 .viewer.panning { cursor: grabbing; }
+.viewer { position: relative; }
+.new-cut { position: absolute; bottom: 14px; left: 50%; z-index: 3; transform: translateX(-50%); padding: 9px 16px; border-radius: 9px; background: var(--accent); color: #15122b; font-weight: 600; box-shadow: 0 4px 18px rgba(0, 0, 0, 0.4); white-space: nowrap; }
+.new-cut:hover { filter: brightness(1.07); }
 .viewer-empty { margin: auto; color: var(--muted); }
 .viewer:fullscreen { padding: 0; background: #000; }
 
@@ -94,6 +97,9 @@
 .tl-ticks span:first-child { transform: none; }
 .tl-ticks span.end { transform: translateX(-100%); }
 .tl-film { display: block; width: 100%; height: 54px; border-radius: 4px; background: var(--wash); }
+.tl-ranges { position: absolute; inset: auto 0 0; height: 54px; overflow: hidden; border-radius: 4px; }
+.tl-range { position: absolute; top: 0; bottom: 0; border: solid var(--accent); border-width: 0 2px; background: rgba(169, 163, 255, 0.28); pointer-events: none; }
+.tl-range.live { background: rgba(169, 163, 255, 0.5); }
 .tl-marks { position: absolute; inset: 0; pointer-events: none; }
 .mark { position: absolute; top: 20px; width: 22px; height: 22px; margin-left: -11px; display: grid; place-items: center; border: 1.5px solid var(--fg); border-radius: 50%; background: var(--bg); color: var(--fg); font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; pointer-events: auto; z-index: 2; }
 .mark svg { width: 13px; height: 13px; stroke-width: 2.4; }
@@ -173,6 +179,24 @@
 .note-group { margin: 18px 0 4px; color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .note-group:first-child { margin-top: 0; }
 
+.sent-tag.done { color: var(--green); font-weight: 550; }
+.sent-tag.reply { color: var(--accent-text); font-weight: 550; }
+.sent-tag:is(.replying, .working) { animation: breathe 1.6s ease-in-out infinite; }
+@keyframes breathe { 50% { opacity: 0.45; } }
+.is-done .note-text { color: var(--muted); }
+/* The conversation under a comment */
+.talk { grid-column: 2 / -1; display: grid; gap: 8px; margin: 2px 4px 0 0; }
+/* A start and an end take the first line to themselves. */
+.note-item.stretch { grid-template-columns: 1fr auto; }
+.note-item.stretch .note-mark { grid-area: 1 / 1; justify-self: start; }
+.note-item.stretch .remove { grid-area: 1 / 2; }
+.note-item.stretch :is(.note-text, .talk, .note-foot) { grid-column: 1 / -1; }
+.doc-note .talk { grid-column: 1 / -1; margin-top: 6px; }
+.doc-note > .sent-tag:last-child { grid-column: 1 / -1; margin-top: 4px; }
+.said-by { padding-left: 10px; border-left: 2px solid var(--stroke); }
+.said-by.agent { border-color: var(--accent); }
+.said-by .who { color: var(--muted); font-size: 12px; font-weight: 550; }
+.said-by p { overflow-wrap: anywhere; white-space: pre-wrap; }
 
 /* Docs: the quoted text sits above the comment, in both the box and the list */
 .doc-note { grid-template-columns: 1fr auto auto; gap: 2px 8px; }
@@ -186,6 +210,8 @@
 .check-notes { padding: 0 6px 4px 36px; }
 .check-notes .note-item { margin: 0; padding: 3px 4px 7px 10px; grid-template-columns: 1fr auto; }
 .check-notes .note-foot { grid-column: 1; }
+.check-notes .talk { grid-column: 1 / -1; }
+.note-foot:has(.sent-tag):not(:has(.note-more:not([hidden]))) { margin-top: 0; }
 .check.open .note-item:hover, .check.open .note-item.active { background: var(--wash); }
 .check-notes .note-mark { display: none; }
 .check:not(.open) .step-no.ok { border-color: transparent; background: var(--wash); color: var(--accent-text); }

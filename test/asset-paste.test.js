@@ -12,7 +12,7 @@ const { start } = await import("../src/server.js");
 
 function request(port, { method = "GET", route = "/", headers = {}, body = null } = {}) {
   return new Promise((resolve, reject) => {
-    const req = http.request({ host: "127.0.0.1", port, method, path: route, headers }, (res) => {
+    const req = http.request({ agent: false, host: "127.0.0.1", port, method, path: route, headers }, (res) => {
       let raw = "";
       res.setEncoding("utf8");
       res.on("data", (chunk) => {

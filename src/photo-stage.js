@@ -9,7 +9,10 @@ import {
   isSwitchingSession,
   isTyping,
   makeApi,
-  offerLeftover,
+  agentPrompt,
+  connectEvents,
+  makeDraft,
+  openTarget,
   renderSend,
   renderTargetCrumb,
   renderTopAgentState,
@@ -1001,13 +1004,13 @@ function renderAgentState() {
   renderTopAgentState(agentState);
   if (page) updateSend();
   $("handoff").hidden = agentState !== "stranded";
-  if (page?.pollCommand) $("handoffCmd").textContent = page.pollCommand;
+  $("handoffCmd").textContent = agentPrompt(page?.pollCommand);
 }
 
 function renderAll() {
   if (!page) return;
   ensureSelection();
-  const folder = page.isDirectory ? page.folder || page.filename : "";
+  const folder = page.copy ? "Copy" : page.isDirectory ? page.folder || page.filename : "";
   const file = view === "grid" && folder ? "" : activeFile || page.filename;
   renderTargetCrumb({ folder, file });
   document.title = `${file || folder} · Human Review`;
@@ -1103,7 +1106,11 @@ async function commentOnCheck(check, feedback) {
 }
 
 let saving = false;
-const syncAdd = () => renderAdd(composeAdd, { text: composeText.value, canApprove: openCheck >= 0 && !checkStatus(checks()[openCheck]), saving, editing: !!editing });
+const draft = makeDraft(api);
+const syncAdd = () => {
+  if (!editing) draft.save(composeText.value, { check: checks()[openCheck]?.id, whole, file: targetFile(), spot });
+  renderAdd(composeAdd, { text: composeText.value, canApprove: openCheck >= 0 && !checkStatus(checks()[openCheck]), saving, editing: !!editing });
+};
 
 /** Enter: save what is typed, or accept the open suggestion if nothing is. */
 async function submit() {
@@ -1206,14 +1213,18 @@ $("handoffCopy").onclick = async () => {
     await navigator.clipboard.writeText($("handoffCmd").textContent);
     toast("Copied");
   } catch {
-    toast("Couldn't copy. Select the command instead.");
+    $("handoffCmd").parentElement.hidden = false;
+    toast("Couldn't copy. Select the prompt instead.");
   }
 };
+
+const reviewed = () => ({ target: page.file, mode: "photo" });
+const reopen = () => openTarget(api, reviewed());
 
 async function endReview() {
   try {
     await api(`/api/session/${sessionId}/end`, { method: "POST" });
-    showEnded("Review ended", "You can close this tab.");
+    showEnded("Review ended", "Your comments are saved.", reopen);
   } catch (err) {
     toast(err.message);
   }
@@ -1311,27 +1322,37 @@ async function boot() {
   pageKey = data.key;
   page = data.page;
   activeFile = itemsList()[0]?.name || "";
-  offerLeftover(data.leftover, async () => {
-    page = (await api(`/api/page/${pageKey}/discard`, { method: "POST" })).page;
-    renderAll();
-  });
   renderAll();
-  if (nextOpen(checks(), checkStatus) >= 0) openNext(-1);
+  // Half-typed text comes back on the photo it was about.
+  const held = page.draft;
+  if (held) {
+    const { check, file, spot: at } = held.about || {};
+    if (itemByName(file)) select(file);
+    const i = checks().findIndex((k) => k.id === check);
+    if (i >= 0) openPoint(i);
+    composeText.value = held.text;
+    whole = !!held.about?.whole;
+    spot = at || null;
+    heldFile = whole || i >= 0 || !itemByName(file) ? "" : file;
+    renderAll();
+  } else if (nextOpen(checks(), checkStatus) >= 0) openNext(-1);
+  draft.follow(pageKey, held);
 
-  const es = new EventSource(`/events/${sessionId}`);
-  es.addEventListener("agent", (ev) => {
-    try {
-      agentState = JSON.parse(ev.data).state || "idle";
-      renderAgentState();
-    } catch {}
-  });
-  es.addEventListener("sessions", () => topbar.refreshSessions());
-  es.addEventListener("refresh", () => {
-    if (!pending) refreshPage().catch(() => {});
-  });
-  es.addEventListener("ended", () => {
-    es.close();
-    showEnded("Review ended", "You can close this tab.");
+  connectEvents({
+    sessionId,
+    api,
+    target: reviewed,
+    on: {
+      agent: (data) => {
+        agentState = data.state || "idle";
+        renderAgentState();
+      },
+      sessions: () => topbar.refreshSessions(),
+      refresh: () => {
+        if (!pending) refreshPage().catch(() => {});
+      },
+      ended: () => showEnded("Review ended", "Your comments are saved.", reopen),
+    },
   });
 
   window.addEventListener("pagehide", () => {
@@ -1340,4 +1361,8 @@ async function boot() {
   });
 }
 
-boot().catch((err) => showEnded("Could not load review", err.message));
+boot().catch((err) => {
+  // Another window took this one's place. Its address leads to the new one.
+  if (err.message === "unknown session") location.replace(`/s/${sessionId}`);
+  else showEnded("Could not load review", err.message);
+});

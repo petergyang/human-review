@@ -73,14 +73,6 @@
 
     <aside class="rail" id="rail" aria-label="Review">
       <div class="rail-scroll">
-        <div id="leftover" class="leftover" hidden>
-          <p id="leftoverText"></p>
-          <div class="leftover-actions">
-            <button type="button" id="leftoverKeep" class="btn-ghost">Keep</button>
-            <button type="button" id="leftoverDiscard" class="btn-ghost danger-hover">Discard</button>
-          </div>
-        </div>
-
         <section id="suggested" hidden>
           <div class="rail-head">
             <h2 class="rail-title">Review <span class="num" id="checksCount"></span></h2>
@@ -110,10 +102,10 @@
         </div>
         <p class="dictate-status" id="dictateStatus" role="status" hidden></p>
         <div class="handoff" id="handoff" hidden>
-          <p class="handoff-title">Sent, but no agent is listening</p>
-          <p class="handoff-body">Run this in your agent, or have it call get_review_feedback:</p>
-          <div class="handoff-cmd"><code id="handoffCmd"></code></div>
-          <button type="button" id="handoffCopy" class="btn-ghost">Copy command</button>
+          <p class="handoff-title">No agent is listening yet</p>
+          <p class="handoff-body">Your comments are saved. Paste a prompt into Claude Code, Codex or Cursor to get answers.</p>
+          <div class="handoff-cmd" hidden><code id="handoffCmd"></code></div>
+          <button type="button" id="handoffCopy" class="btn-primary">Copy prompt</button>
         </div>
       </div>
     </aside>

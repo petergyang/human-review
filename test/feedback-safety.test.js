@@ -17,7 +17,7 @@ function request(port, token, { method = "GET", route = "/", body = null } = {})
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
-        host: "127.0.0.1",
+        agent: false, host: "127.0.0.1",
         port,
         method,
         path: route,
@@ -52,7 +52,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function ackAndAbandon(port, token, target, ms = 200) {
   return new Promise((resolve) => {
     const req = http.request({
-      host: "127.0.0.1",
+      agent: false, host: "127.0.0.1",
       port,
       path: `/api/poll?target=${encodeURIComponent(target)}&ack=1`,
       headers: { "x-human-review-token": token },

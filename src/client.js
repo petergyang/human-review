@@ -23,6 +23,8 @@ export function request(server, options, body) {
       {
         host: "127.0.0.1",
         port,
+        // A restarted server keeps its port, so a kept connection may lead to the old one.
+        agent: false,
         ...options,
         headers: { ...(token ? { "x-human-review-token": token } : {}), ...(options.headers || {}) },
       },
@@ -100,6 +102,7 @@ export function pollOnce(server, target, ack, timeoutMs) {
       {
         host: "127.0.0.1",
         port: server.port,
+        agent: false,
         method: "GET",
         path: `/api/poll?${query}`,
         headers: { "x-human-review-token": server.token || "" },

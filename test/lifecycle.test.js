@@ -17,7 +17,7 @@ function request(port, token, { method = "GET", route = "/", body = null, header
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
-        host: "127.0.0.1",
+        agent: false, host: "127.0.0.1",
         port,
         method,
         path: route,
@@ -52,7 +52,7 @@ function poll(port, token, target, { ack = false } = {}) {
   const state = { settled: false, req: null };
   state.promise = new Promise((resolve, reject) => {
     const req = http.request(
-      { host: "127.0.0.1", port, path: `/api/poll?target=${encodeURIComponent(target)}${ack ? "&ack=1" : ""}`, headers: { "x-human-review-token": token } },
+      { agent: false, host: "127.0.0.1", port, path: `/api/poll?target=${encodeURIComponent(target)}${ack ? "&ack=1" : ""}`, headers: { "x-human-review-token": token } },
       (res) => {
         let raw = "";
         res.setEncoding("utf8");
@@ -104,7 +104,7 @@ const htmlFile = (name, body = "<p>Alpha</p><p>Beta</p>") => {
   return file;
 };
 
-test("closing the tab ends the review and releases the waiting poll with the unsent counts", async (t) => {
+test("a tab that stays closed past the grace releases the waiting poll with the unsent counts", async (t) => {
   const file = htmlFile("close.html");
   const { port, token, dispose } = await start(0);
   t.after(() => dispose());

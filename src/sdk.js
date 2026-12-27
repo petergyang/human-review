@@ -123,7 +123,7 @@ shadow.innerHTML = `
   <div class="box outline" id="outline"></div>
   <div class="box active" id="activeBox"></div>
   <div class="chips" id="chips">
-    <button class="chip danger" id="chipDelete" title="Delete this block" aria-label="Delete this block">&#10005;</button>
+    <button class="chip danger" id="chipDelete" title="Delete this block" aria-label="Delete this block"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5h11M6 4.5v-2h4v2M4 4.5l.7 9h6.6l.7-9"/></svg></button>
   </div>
   <div class="grip" id="grip" title="Drag to resize"></div>
   <div class="hint" id="hint"></div>
@@ -168,9 +168,9 @@ function showMover(el) {
     return;
   }
   els.mover.style.display = "flex";
-  // Half-overlap the block's edge: the pointer can travel from text to handle
+  // Just touching the block's edge, clear of the words: the pointer can travel from text to handle
   // without ever leaving the block, so the hover state never drops.
-  els.mover.style.left = `${Math.max(4, r.left - 9)}px`;
+  els.mover.style.left = `${Math.max(4, r.left - 16)}px`;
   els.mover.style.top = `${Math.max(4, r.top + 1)}px`;
 }
 

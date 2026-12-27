@@ -55,7 +55,7 @@ export const MCP_TOOLS = [
   {
     name: "get_review_feedback",
     description:
-      "Check or wait for feedback from an active human-review session. Pass wait_seconds=0 for an instant check, or wait_seconds>0 (e.g. 120) to wait until the user clicks Send.",
+      "Check or wait for the user in an active human-review session. Returns status 'message' when they wrote a comment to talk about (answer with reply_to_comments, edit nothing), or 'feedback' when they pressed Make changes. Pass wait_seconds=0 for an instant check, or wait_seconds>0 (e.g. 120) to wait.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -67,11 +67,30 @@ export const MCP_TOOLS = [
         },
         wait_seconds: {
           type: "number",
-          description: "Seconds to wait for Send (0 = check immediately without blocking). Default 0.",
+          description: "Seconds to wait for the user (0 = check immediately without blocking). Default 0.",
         },
         ack: {
           type: "boolean",
           description: "Acknowledge the previously handled batch before checking or waiting.",
+        },
+      },
+    },
+  },
+  {
+    name: "reply_to_comments",
+    description:
+      "Write back under the user's comments. For status 'message': say what you will do, or offer two or three short numbered options, and do not edit yet. After applying a 'feedback' batch: say what you changed for each comment, one short line each, before you acknowledge it.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["target", "replies"],
+      properties: {
+        target: { type: "string", description: "The reviewed file path, folder path, or localhost URL." },
+        replies: {
+          type: "array",
+          description:
+            "One entry per comment: { id, text }. Optional t: where the fix sits in the new cut of a video, in seconds. Optional quote: a few words of the new text in a doc. Clicking the comment jumps there. Optional open: true leaves that comment open after the batch, because it still needs the user's answer.",
+          items: { type: "object" },
         },
       },
     },
@@ -176,6 +195,19 @@ async function callTool(name, args = {}) {
     }
     if (!result.raw) return { status: "empty" };
     return JSON.parse(result.raw);
+  }
+
+  if (name === "reply_to_comments") {
+    const target = canonicalTarget(String(args.target || "")).value;
+    const server = await ensureServer();
+    const res = await request(
+      server,
+      { method: "POST", path: "/api/reply", headers: { "content-type": "application/json" } },
+      { target, replies: args.replies }
+    );
+    const body = JSON.parse(res.raw || "{}");
+    if (res.status !== 200) throw new Error(body.error || `HTTP ${res.status}`);
+    return body;
   }
 
   if (name === "ack_review_feedback") {
