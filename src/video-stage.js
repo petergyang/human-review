@@ -196,6 +196,7 @@ video.addEventListener("play", () => {
 video.addEventListener("pause", () => setIcon($("play"), "play"));
 video.addEventListener("volumechange", () => setIcon($("mute"), video.muted ? "muted" : "sound"));
 video.addEventListener("error", () => {
+  if (!surface.isConnected) return; // the review has ended
   surface.hidden = true;
   $("mediaStatus").hidden = false;
   $("mediaStatus").textContent = "This browser can't play that video's format.";
@@ -281,6 +282,7 @@ function showRanges(live = range) {
 }
 
 function renderTimeline() {
+  if (!surface.isConnected) return;
   const dur = durationOf();
   if (!dur || !page) return;
   const pct = (t) => `${Math.min(100, (t / dur) * 100)}%`;
@@ -881,6 +883,7 @@ video.addEventListener("play", () => dictation.stop());
 // ---------------------------------------------------------- send, end, keys
 
 function renderAgentState() {
+  if (!$("handoff")) return; // the review has ended
   renderTopAgentState(agentState);
   if (page) updateSend();
   $("handoff").hidden = agentState !== "stranded";
@@ -997,7 +1000,7 @@ const topbar = initTopbar({
 });
 
 function renderAll() {
-  if (!page) return;
+  if (!page || !$("handoff")) return;
   const filename = page.filename || "Video";
   renderTargetCrumb({ folder: page.copy ? "Copy" : page.folder || "", file: filename });
   document.title = `${filename} · Human Review`;

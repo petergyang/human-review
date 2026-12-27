@@ -143,3 +143,19 @@ test("a localhost route is visually editable and returns source-directed feedbac
 });
 
 test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+test("a localhost site that isn't running says so in plain words", async (t) => {
+  const app = http.createServer();
+  const port = await listen(app);
+  app.close();
+  await once(app, "close");
+  const review = await start();
+  t.after(() => review.dispose());
+  const opened = await request(review.port, review.token, {
+    method: "POST",
+    route: "/api/session",
+    body: { target: `http://localhost:${port}/wiki` },
+  });
+  assert.ok(opened.status >= 400);
+  assert.equal(JSON.parse(opened.raw).error, `Nothing is running at localhost:${port}. Start that site, then try again.`);
+});
