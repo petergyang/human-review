@@ -205,6 +205,15 @@ function showDropline(drop, pointer, movingLabel) {
   els.dragLabel.style.top = `${below ? pointer.y + 18 : pointer.y - 34}px`;
 }
 
+/** The element the dark "active" frame belongs to, so scrolling can move the frame with it. */
+let activeEl = null;
+
+/** Frame the element a comment is being written about, or hide the frame for null. */
+function placeActive(el) {
+  activeEl = el;
+  place(els.activeBox, el);
+}
+
 function place(box, el, pad = 2) {
   if (!el || !el.isConnected) {
     box.style.display = "none";
@@ -652,7 +661,7 @@ function queueEdit(payload) {
 
 function clearPending() {
   pending = null;
-  place(els.activeBox, null);
+  placeActive(null);
 }
 
 /**
@@ -688,7 +697,7 @@ function settleSelection() {
 function openElementCompose(container) {
   if (pending && pending.element === container.el) return;
   pending = { kind: "element", element: container.el };
-  place(els.activeBox, container.el);
+  placeActive(container.el);
   post("eh:compose", {
     kind: "element",
     quote: container.label,
@@ -748,7 +757,7 @@ function activate(id, scroll) {
   }
   for (const mark of document.querySelectorAll(`mark[${MARK_ATTR}]`)) mark.classList.remove("eh-active");
   for (const mark of marks) mark.classList.add("eh-active");
-  place(els.activeBox, target);
+  placeActive(target);
   if (target && scroll) {
     // Reveal a target hidden inside a collapsed tab or accordion.
     let hidden = target.closest("[hidden]") || null;
@@ -1747,6 +1756,7 @@ function boot() {
 
   const reposition = () => {
     place(els.outline, hoverTarget);
+    place(els.activeBox, activeEl);
     showChip(hoverTarget);
     showMover(moving ? null : hoverMove);
     showGrip(resizing ? resizing.el : hoverMedia);
@@ -1804,7 +1814,7 @@ function boot() {
       case "eh:remove":
         unwrap(msg.id);
         document.querySelectorAll(`[data-eh-el="${CSS.escape(msg.id)}"]`).forEach((el) => el.removeAttribute("data-eh-el"));
-        place(els.activeBox, null);
+        placeActive(null);
         break;
       case "eh:activate":
         activate(msg.id, !!msg.scroll);
