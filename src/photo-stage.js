@@ -1001,6 +1001,7 @@ function updateSend() {
 }
 
 function renderAgentState() {
+  if (!$("handoff")) return; // the review has ended
   renderTopAgentState(agentState);
   if (page) updateSend();
   $("handoff").hidden = agentState !== "stranded";
@@ -1008,7 +1009,7 @@ function renderAgentState() {
 }
 
 function renderAll() {
-  if (!page) return;
+  if (!page || !$("handoff")) return;
   ensureSelection();
   const folder = page.copy ? "Copy" : page.isDirectory ? page.folder || page.filename : "";
   const file = view === "grid" && folder ? "" : activeFile || page.filename;

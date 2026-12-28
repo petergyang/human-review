@@ -119,6 +119,7 @@ async function fetchLocalPage(target, redirects = 0) {
     if (err.name === "TimeoutError") {
       throw new Error(`Localhost did not answer within ${LOCAL_FETCH_TIMEOUT_MS / 1000}s for ${url}`);
     }
+    if (err.cause) throw new Error(`Nothing is running at ${new URL(url).host}. Start that site, then try again.`);
     throw err;
   }
   if (response.status >= 300 && response.status < 400) {

@@ -1,6 +1,6 @@
 /**
  * Shared chrome for the Docs, Video, and Photo stages: icons, theme, the
- * breadcrumb, agent status, the session switcher, and the few pieces of rail
+ * breadcrumb, agent status, the menu, and the few pieces of rail
  * UI (notes, drafts, toasts) that the media stages have in common.
  */
 
@@ -90,7 +90,7 @@ export function toast(message) {
   }
   el.textContent = message;
   clearTimeout(el._t);
-  el._t = setTimeout(() => el.remove(), 2400);
+  el._t = setTimeout(() => el.remove(), Math.max(2400, message.length * 70));
 }
 
 /** Enter submits, but not when it is only confirming an IME composition. */
@@ -589,9 +589,6 @@ function initPanelToggle(mode) {
   return { open: () => set(false) };
 }
 
-const STAGES = ["docs", "video", "photo"];
-const STAGE_LABEL = { docs: "Docs", video: "Video", photo: "Photos" };
-
 let switchingSession = false;
 export function isSwitchingSession() {
   return switchingSession;
@@ -648,8 +645,7 @@ function initPanelResize() {
 }
 
 export function initTopbar({ sessionId, token, mode, onSend, onEnd, shortcuts = [] }) {
-  const switcher = document.getElementById("stageSwitcher");
-  const more = document.getElementById("stageMore");
+  const button = document.getElementById("menuButton");
   const menu = document.getElementById("sessionMenu");
   const api = makeApi(token);
   let sessions = [];
@@ -668,27 +664,15 @@ export function initTopbar({ sessionId, token, mode, onSend, onEnd, shortcuts = 
     return "";
   }
 
-  async function goTo(entry) {
-    if (isCurrent(entry)) return closeMenu();
+  function goTo(entry) {
     switchingSession = true;
-    try {
-      if (entry.path && entry.review_open) {
-        location.assign(entry.path);
-        return;
-      }
-      const opened = await api("/api/session", { method: "POST", body: { target: entry.target, mode: entry.mode } });
-      location.assign(opened.path);
-    } catch (err) {
-      switchingSession = false;
-      closeMenu();
-      toast(err.message);
-    }
+    location.assign(entry.path);
   }
 
   function closeMenu() {
     if (!menu || menu.hidden) return;
     menu.hidden = true;
-    switcher.setAttribute("aria-expanded", "false");
+    button.setAttribute("aria-expanded", "false");
   }
 
   function menuButton(className, label, onClick) {
@@ -705,46 +689,32 @@ export function initTopbar({ sessionId, token, mode, onSend, onEnd, shortcuts = 
     row.type = "button";
     row.className = "session-row";
     row.title = entry.target;
-    if (isCurrent(entry)) row.setAttribute("aria-current", "page");
     const glyph = document.createElement("i");
     setIcon(glyph, entry.mode);
     const name = document.createElement("span");
     name.className = "session-name";
-    name.textContent = entry.filename || entry.target;
+    name.textContent = entry.filename.split("/").filter(Boolean).pop() || entry.target;
     const status = document.createElement("span");
     status.className = "session-status";
     status.textContent = statusOf(entry);
     row.append(glyph, name, status);
-    if (isCurrent(entry)) {
-      const here = document.createElement("i");
-      here.className = "session-here";
-      setIcon(here, "check");
-      row.append(here);
-    }
     row.addEventListener("click", () => goTo(entry));
     return row;
   }
 
   function renderMenu() {
     menu.textContent = "";
-    for (const stage of STAGES) {
-      const rows = sessions.filter((s) => s.mode === stage);
-      if (!rows.length) continue;
+    const others = sessions.filter((s) => s.review_open && !isCurrent(s));
+    if (others.length) {
       const head = document.createElement("div");
       head.className = "session-head";
-      head.textContent = STAGE_LABEL[stage];
-      menu.append(head, ...rows.map(sessionRow));
-    }
-    if (sessions.length < 2) {
-      const hint = document.createElement("p");
-      hint.className = "session-hint";
-      hint.append("Other files you open show up here.");
-      menu.append(hint);
+      head.textContent = "Switch to";
+      menu.append(head, ...others.map(sessionRow));
     }
     const foot = document.createElement("div");
     foot.className = "session-foot";
     foot.append(
-      menuButton("menu-item", "Open a file…", async () => {
+      menuButton("menu-item", "Open another file…", async () => {
         try {
           location.assign((await api("/api/start", { method: "POST" })).path);
         } catch (err) {
@@ -798,26 +768,19 @@ export function initTopbar({ sessionId, token, mode, onSend, onEnd, shortcuts = 
     } catch {
       return;
     }
-    const others = sessions.filter((s) => !isCurrent(s)).length;
-    if (more) {
-      more.hidden = others === 0;
-      more.textContent = `+${others}`;
-    }
-    if (switcher) switcher.title = others ? `Switch review (${others} more open)` : "Reviews and options";
     if (menu && !menu.hidden) renderMenu();
   }
 
-  if (switcher && menu) {
-    switcher.querySelector(".stage-name").textContent = STAGE_LABEL[mode] || mode;
-    switcher.addEventListener("click", async () => {
+  if (button && menu) {
+    button.addEventListener("click", async () => {
       if (!menu.hidden) return closeMenu();
       await refreshSessions();
       renderMenu();
       menu.hidden = false;
-      switcher.setAttribute("aria-expanded", "true");
+      button.setAttribute("aria-expanded", "true");
     });
     document.addEventListener("pointerdown", (e) => {
-      if (!e.target.closest("#stageSwitcher, #sessionMenu")) closeMenu();
+      if (!e.target.closest("#menuButton, #sessionMenu")) closeMenu();
     });
     // The docs stage is an iframe: a click in there only shows up here as a blur.
     window.addEventListener("blur", closeMenu);
@@ -827,7 +790,7 @@ export function initTopbar({ sessionId, token, mode, onSend, onEnd, shortcuts = 
         if (e.key !== "Escape" || menu.hidden) return;
         e.stopPropagation();
         closeMenu();
-        switcher.focus();
+        button.focus();
       },
       true
     );

@@ -70,7 +70,9 @@ async function waitForServer(notPid) {
       const saved = JSON.parse(fs.readFileSync(record, "utf8"));
       if (notPid && saved.pid === notPid) throw new Error("stale record");
       const health = await request(saved, "GET", "/health");
-      if (health.status === 200) return saved;
+      // A restarted server reuses the last port and answers a moment before it
+      // announces itself, so the record can still be the previous server's.
+      if (health.status === 200 && health.body.pid === saved.pid) return saved;
     } catch {
       // Not announced yet.
     }
