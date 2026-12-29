@@ -27,6 +27,8 @@ const state = {
   key: null,
   page: null,
   compose: null,
+  slide: null, // the slide on screen, when the page is a deck
+  wholePage: false, // the next comment is about the whole deck, not that slide
   active: null,
   agent: "idle",
   save: "idle",
@@ -142,7 +144,9 @@ async function loadPage(key, { reload = true } = {}) {
   state.framePolicy = framePolicy(state.page, ARTIFACT_ORIGIN);
   frame.setAttribute("sandbox", state.framePolicy.sandbox);
   state.orphans = new Set();
+  state.slide = null;
   if (moved) {
+    state.wholePage = false;
     // What was typed stays with the page it was typed on.
     const held = state.page.draft;
     draft.follow(key, held);
@@ -151,6 +155,7 @@ async function loadPage(key, { reload = true } = {}) {
     state.editing = state.active = held?.about?.comment || null;
   } else {
     state.compose = null;
+    state.wholePage = false;
     if (state.editing) $("composeText").value = "";
     state.editing = null;
     state.active = null;
@@ -223,10 +228,10 @@ function render() {
   const box = $("composeText");
   const editing = comments.find((c) => c.id === state.editing);
   if (!editing) state.editing = null;
-  const about = editing ? (editing.kind === "overall" ? null : editing) : state.compose;
+  const about = editing ? (editing.kind === "overall" ? null : editing) : subject();
   const back = replying(editing);
-  $("target").textContent = (back ? "Reply  " : editing ? "Editing  " : "") + (about ? tidy(nameOf(about), 140) : "Whole page");
-  $("targetClear").hidden = !state.compose && !editing;
+  $("target").textContent = (back ? "Reply  " : editing ? "Editing  " : "") + (about ? tidy(placeOf(about), 140) : "Whole page");
+  $("targetClear").hidden = !about && !editing;
   $("targetClear").title = back ? "Stop replying" : editing ? "Stop editing" : "Comment on the whole page instead";
   $("targetClear").setAttribute("aria-label", $("targetClear").title);
   box.placeholder = back ? (editing.state === "done" ? "Still not right? Say what to change" : "Write back to your agent…") : state.compose ? "Add a comment…" : "Add a comment, or select something on the page first";
@@ -244,7 +249,7 @@ function render() {
     const quote = document.createElement("button");
     quote.type = "button";
     quote.className = "doc-quote";
-    quote.textContent = comment.kind === "overall" ? "Whole page" : tidy(nameOf(comment), 140);
+    quote.textContent = comment.kind === "overall" ? "Whole page" : tidy(placeOf(comment), 140);
 
     const body = document.createElement("p");
     body.className = "note-text";
@@ -515,8 +520,32 @@ async function openCompose(detail) {
   $("composeText").value = "";
 }
 
+/** The page moved to another slide. With nothing typed, the box moves with it. */
+function showSlide(slide) {
+  const moved = slide?.selector !== state.slide?.selector;
+  state.slide = slide;
+  if (moved && !state.editing && !$("composeText").value.trim()) cancelCompose();
+  else render();
+}
+
 /** A comment on a whole block is named by the block's first words. */
 const nameOf = (item) => item.fixed_quote || item.anchor?.text || item.quote;
+/** In a deck, the slide comes first. A comment on a whole slide is already named by it. */
+const placeOf = (item) => {
+  const name = nameOf(item);
+  return item.slide && !name.startsWith(slideName(item.slide)) ? `Slide ${item.slide.number} · ${name}` : name;
+};
+const slideName = (slide) => `Slide ${slide.number}${slide.title ? ` · ${slide.title}` : ""}`;
+
+/** What a comment typed now is about: the spot clicked, else the slide on screen, else the whole page. */
+function subject() {
+  if (state.compose) return state.compose;
+  const slide = state.wholePage ? null : state.slide;
+  if (!slide) return null;
+  const name = slideName(slide);
+  return { kind: "element", quote: name, anchor: { selector: slide.selector, label: name, text: name }, slide };
+}
+
 /** "Before we left · p 3" is exact for the agent. People only need the heading. */
 const BLOCK_SUFFIX = / · (new )?(p|li|ul|ol|dl|dt|dd|div|section|article|figure|figcaption|blockquote|pre|table|t[rdh]|img|svg|video|h[1-6])( \d+)?$/;
 
@@ -528,6 +557,7 @@ const anchored = () =>
 
 function cancelCompose() {
   $("composeText").value = "";
+  state.wholePage = false;
   if (state.compose) toFrame({ type: "eh:cancel" });
   state.compose = null;
   if (state.editing) state.active = null;
@@ -549,11 +579,11 @@ function answerNext() {
 
 async function commitCompose() {
   dictation.stop();
-  const compose = state.compose;
+  const compose = subject();
   const feedback = $("composeText").value.trim();
   if (!feedback) return;
   if (state.editing) return saveEdit();
-  const about = compose ? { kind: compose.kind, quote: compose.quote, anchor: compose.anchor } : { kind: "overall" };
+  const about = compose ? { kind: compose.kind, quote: compose.quote, anchor: compose.anchor, slide: compose.slide } : { kind: "overall" };
   let result;
   try {
     result = await api(`/api/page/${state.key}/comment`, {
@@ -566,6 +596,7 @@ async function commitCompose() {
   if (compose) toFrame({ type: "eh:commit", id: result.comment.id });
   $("composeText").value = "";
   state.compose = null;
+  state.wholePage = false;
   state.page = result.page;
   state.active = result.comment.id;
   state.sent = false;
@@ -633,6 +664,7 @@ window.addEventListener("message", async (event) => {
 
   switch (msg.type) {
     case "eh:ready": {
+      showSlide(msg.slide || null);
       toFrame({ type: "eh:anchors", comments: anchored() });
       if (state.reloading) {
         toFrame({ type: "eh:restoreScroll", x: state.scroll.x, y: state.scroll.y });
@@ -653,7 +685,10 @@ window.addEventListener("message", async (event) => {
       break;
     }
     case "eh:compose":
-      await openCompose({ kind: msg.kind, quote: msg.quote, anchor: msg.anchor });
+      await openCompose({ kind: msg.kind, quote: msg.quote, anchor: msg.anchor, slide: msg.slide || null });
+      break;
+    case "eh:slide":
+      showSlide(msg.slide || null);
       break;
     case "eh:dismiss":
       if (!$("composeText").value.trim()) cancelCompose();
@@ -666,7 +701,7 @@ window.addEventListener("message", async (event) => {
       render();
       break;
     case "eh:notInView":
-      toast("That comment is not visible in this view");
+      toast(msg.slide ? `That comment is on slide ${msg.slide.number}` : "That comment is not visible in this view");
       break;
     case "eh:edit":
       editChain = editChain.then(async () => {
@@ -777,11 +812,14 @@ $("targetClear").addEventListener("click", () => {
   if (state.editing) return cancelCompose();
   toFrame({ type: "eh:cancel" });
   state.compose = null;
+  state.wholePage = true;
   render();
   $("composeText").focus();
 });
 
 $("composeText").addEventListener("input", () => {
+  // Words belong to the slide they were started on, even if you flip ahead.
+  if (!state.editing && $("composeText").value.trim()) state.compose = subject();
   render(); // an unsaved comment can be sent too
 });
 $("composeText").addEventListener("keydown", (event) => {

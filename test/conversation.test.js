@@ -287,3 +287,27 @@ test("writing back on a finished comment is about the fix, not the old spot", as
   const [message] = (await poll(port, token, file).promise).messages;
   assert.equal(message.quote, "Beta");
 });
+
+test("a comment in a deck reaches the agent with its slide, in the conversation and in the batch", async (t) => {
+  const file = htmlFile("deck.html");
+  const { port, token, dispose } = await start(0);
+  t.after(() => dispose());
+  const opened = await open(port, token, file);
+  const waiting = poll(port, token, file);
+  await sleep(30);
+  const slide = { number: 6, total: 16, title: "Four moments", selector: "#deck > section:nth-of-type(6)" };
+  const { comment } = await ask(port, token, opened, { kind: "element", quote: "Slide 6 · Four moments", slide, feedback: "Move this up" });
+  const expected = { number: 6, total: 16, title: "Four moments" };
+  assert.deepEqual((await waiting.promise).messages[0].slide, expected);
+  await reply(port, token, file, [{ id: comment.id, text: "Will do." }]);
+
+  // Nonsense from the page is dropped, and a note on the whole deck has no slide.
+  const { comment: odd } = await ask(port, token, opened, { kind: "selection", quote: "Alpha", slide: { number: "x" }, feedback: "Hm" });
+  const { comment: all } = await ask(port, token, opened, { kind: "overall", slide, feedback: "Shorter overall" });
+  assert.equal(odd.slide, undefined);
+  assert.equal(all.slide, undefined);
+
+  await send(port, token, opened.key, opened.sessionId);
+  const batch = await poll(port, token, file).promise;
+  assert.deepEqual(batch.pages[0].comments.map((c) => c.slide), [expected, undefined]);
+});

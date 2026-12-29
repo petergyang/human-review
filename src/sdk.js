@@ -9,6 +9,7 @@ import { buildContext, findQuote } from "./anchor-text.js";
 import { hashClickAction, inPageControl, navigationHref } from "./click-target.js";
 import { linkStyleFixup, listCommandFor, listStyleFixup, normalizeHref } from "./editing.js";
 import { keepBodyEditable, serializeDocument, UI_ATTR, MARK_ATTR } from "./serialize.js";
+import { watchSlides } from "./slides.js";
 
 /**
  * True when an "Enter" keydown is really an IME confirming its composition
@@ -37,6 +38,7 @@ let resizing = null; // live drag state while the grip is held
 let suppressUntil = 0; // ignore the mouseup/click that ends a resize drag
 let saveTimer = null;
 let composeOpen = false;
+let slides = null; // the deck on this page, when it is one
 /** True when the page's own scripts rewrote the DOM before any user edit. */
 let dynamic = false;
 
@@ -359,7 +361,7 @@ function hasOwnText(el) {
 function cssPath(el) {
   const parts = [];
   let node = el;
-  while (node && node.nodeType === 1 && node !== document.body && parts.length < 8) {
+  while (node && node.nodeType === 1 && node !== document.body) {
     if (node.id) {
       parts.unshift(`#${CSS.escape(node.id)}`);
       return parts.join(" > ");
@@ -374,8 +376,12 @@ function cssPath(el) {
 
 /** The heading a block sits under, used to name edits in arbitrary HTML. */
 function precedingHeading(el) {
+  // In a deck, the headings before this one belong to slides nobody can see.
+  const slide = slides && slides.slideAround(el);
+  if (slides && !slide && slides.current()) return "";
   let node = el;
   while (node && node !== document.body) {
+    if (slide && node === slide) return slides.title(slide);
     let sib = node.previousElementSibling;
     while (sib) {
       if (/^h[1-6]$/i.test(sib.tagName) && sib.textContent.trim()) return sib.textContent.trim();
@@ -438,6 +444,8 @@ function targetFor(node) {
     if (el !== document.body && MEDIA.test(el.tagName)) block = el;
     else return null;
   }
+  // The gaps around a slide belong to the slide, not to all of them at once.
+  if (slides && slides.wraps(block)) block = slides.current();
 
   if (!pinnedLabels.has(block)) {
     // A heading names itself; the heading before it would mislabel the edit.
@@ -681,6 +689,7 @@ function settleSelection() {
     kind: "selection",
     quote,
     anchor: { ...context, selector: cssPath(range.commonAncestorContainer.parentElement || document.body) },
+    slide: slides.slideFor(range.startContainer),
   });
   return true;
 }
@@ -693,7 +702,8 @@ function openElementCompose(container) {
     kind: "element",
     quote: container.label,
     // What the reviewer sees: the block's own first words, not "p 3".
-    anchor: { selector: cssPath(container.el), label: container.label, text: container.authored ? container.label : clip(container.el.textContent || container.el.alt, 60) },
+    anchor: { selector: cssPath(container.el), label: container.label, text: slides.nameFor(container.el) || (container.authored ? container.label : clip(container.el.textContent || container.el.alt, 60)) },
+    slide: slides.slideFor(container.el),
   });
 }
 
@@ -701,7 +711,7 @@ function openElementCompose(container) {
 function commitPending(id) {
   if (!pending) return;
   if (pending.kind === "element") {
-    if (pending.element && pending.element.isConnected) pending.element.setAttribute("data-eh-el", id);
+    if (pending.element && pending.element.isConnected) tagElement(pending.element, id);
   } else {
     const { text, map } = flatten();
     const hit = findQuote(text, pending.context);
@@ -710,6 +720,15 @@ function commitPending(id) {
   const sel = document.getSelection();
   if (sel) sel.removeAllRanges();
   clearPending();
+}
+
+/** Several comments can sit on one element, a slide above all, so it lists every id. */
+const tagsOn = (el) => (el.getAttribute("data-eh-el") || "").split(" ").filter(Boolean);
+const tagElement = (el, id) => el.setAttribute("data-eh-el", [...new Set([...tagsOn(el), id])].join(" "));
+function untagElement(el, id) {
+  const left = tagsOn(el).filter((tag) => tag !== id);
+  if (left.length) el.setAttribute("data-eh-el", left.join(" "));
+  else el.removeAttribute("data-eh-el");
 }
 
 function reanchor(comments) {
@@ -723,7 +742,7 @@ function reanchor(comments) {
     if (comment.kind === "element") {
       const el = comment.anchor && comment.anchor.selector ? document.querySelector(comment.anchor.selector) : null;
       // Re-stamp the marker, or "Jump to" has nothing to find after a reload.
-      if (el) el.setAttribute("data-eh-el", comment.id);
+      if (el) tagElement(el, comment.id);
       (el ? resolved : orphaned).push(comment.id);
       continue;
     }
@@ -743,7 +762,7 @@ function activate(id, scroll) {
   const marks = marksFor(id);
   let target = marks[0] || null;
   if (!target) {
-    const el = document.querySelector(`[data-eh-el="${CSS.escape(id)}"]`);
+    const el = document.querySelector(`[data-eh-el~="${CSS.escape(id)}"]`);
     if (el) target = el;
   }
   for (const mark of document.querySelectorAll(`mark[${MARK_ATTR}]`)) mark.classList.remove("eh-active");
@@ -767,8 +786,11 @@ function activate(id, scroll) {
       if (control) control.click();
     }
     const rect = target.getBoundingClientRect();
-    if (!rect.width && !rect.height) {
-      post("eh:notInView", { id });
+    const home = slides.slideAround(target);
+    const elsewhere = home && home !== slides.current();
+    if (elsewhere || (!rect.width && !rect.height)) {
+      if (elsewhere) place(els.activeBox, null);
+      post("eh:notInView", { id, slide: elsewhere ? slides.slideFor(target) : null });
       return;
     }
     // scrollIntoView walks every scrollable ancestor, so targets inside an
@@ -799,6 +821,7 @@ function boot() {
   keepBodyEditable(document.body);
   document.body.spellcheck = false;
   snapshotOrder();
+  slides = watchSlides({ isOurs, cssPath, onChange: (slide) => post("eh:slide", { slide }) });
   baseline = serialize();
   bootSnapshot = baseline;
   watchSelfRendering();
@@ -807,6 +830,8 @@ function boot() {
     if (isOurs(event.target) || resizing || Date.now() < suppressUntil) return;
     setTimeout(() => {
       if (settleSelection()) return;
+      // An arrow is how you get to a slide, never what the comment is about.
+      if (slides.isMover(event.target)) return post("eh:dismiss", {});
       const target = targetFor(event.target);
       if (target) {
         openElementCompose(target);
@@ -872,7 +897,7 @@ function boot() {
       // A <summary>, tab, or other in-page toggle keeps working: collapsed
       // content must stay reachable, and its text stays editable either way.
       const button = event.target.closest && event.target.closest("button, [role='button']");
-      if (href || (button && !inPageControl(event.target))) {
+      if (href || (button && !inPageControl(event.target) && !slides.isMover(event.target))) {
         event.preventDefault();
         event.stopPropagation();
       }
@@ -901,7 +926,7 @@ function boot() {
       showMover(hoverMove);
     }
     showGrip(hoverMedia);
-    const interactive = event.target.closest && event.target.closest("a[href], [data-href], button, [role='button']") && (navigationHref(event.target) || !inPageControl(event.target));
+    const interactive = event.target.closest && event.target.closest("a[href], [data-href], button, [role='button']") && (navigationHref(event.target) || !(inPageControl(event.target) || slides.isMover(event.target)));
     const draggable = hoverMedia && hoverMedia.tagName === "IMG";
     showHint(interactive ? "⌘-click to open" : draggable ? "Drag to move" : "", event.clientX, event.clientY);
   });
@@ -1803,7 +1828,7 @@ function boot() {
         break;
       case "eh:remove":
         unwrap(msg.id);
-        document.querySelectorAll(`[data-eh-el="${CSS.escape(msg.id)}"]`).forEach((el) => el.removeAttribute("data-eh-el"));
+        document.querySelectorAll(`[data-eh-el~="${CSS.escape(msg.id)}"]`).forEach((el) => untagElement(el, msg.id));
         place(els.activeBox, null);
         break;
       case "eh:activate":
@@ -1846,7 +1871,7 @@ function boot() {
     }
   });
 
-  post("eh:ready", { scrollHeight: document.body.scrollHeight });
+  post("eh:ready", { scrollHeight: document.body.scrollHeight, slide: slides.refresh() });
 }
 
 if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);

@@ -310,7 +310,7 @@ export function createServer() {
         id: c.id,
         file: page.kind === "url" ? page.url : page.file,
         about: isOverall(c) ? "everything" : page.mode === "video" ? "this moment" : "this part",
-        ...(isOverall(c) ? {} : page.mode === "video" ? momentOf(c) : { quote: c.quote, anchor: c.anchor }),
+        ...(isOverall(c) ? {} : page.mode === "video" ? momentOf(c) : { quote: c.quote, anchor: c.anchor, ...slideOf(c) }),
         ...(check ? { suggestion: check.label } : {}),
         feedback: c.feedback,
         ...threadOf(c),
@@ -413,6 +413,14 @@ export function createServer() {
 
   /** Feedback on the whole target travels as the batch's overall note. */
   const isOverall = (c) => c.kind === "overall";
+
+  /** Which slide of a deck a comment is on. The title outlives a reorder; the number does not. */
+  const slideOf = (c) => (c.slide ? { slide: { number: c.slide.number, total: c.slide.total, title: c.slide.title } } : {});
+  const cleanSlide = (slide) => {
+    const number = Math.floor(Number(slide?.number));
+    if (!(number > 0)) return null;
+    return { number, total: Math.max(number, Math.floor(Number(slide.total)) || 0), title: String(slide.title || "").slice(0, 120) };
+  };
   const joinOverall = (comments, note) =>
     [...comments.filter(isOverall).map((c) => c.feedback), String(note || "").trim()].filter(Boolean).join("\n");
 
@@ -657,6 +665,7 @@ export function createServer() {
           kind: c.kind,
           quote: c.quote,
           anchor: c.anchor,
+          ...slideOf(c),
           feedback: c.feedback,
           ...threadOf(c),
         })),
@@ -1187,6 +1196,7 @@ export function createServer() {
     "/frame-policy.js": ["frame-policy.js", CORS],
     "/click-target.js": ["click-target.js", CORS],
     "/serialize.js": ["serialize.js", CORS],
+    "/slides.js": ["slides.js", CORS],
   };
 
   /**
@@ -1604,6 +1614,8 @@ export function createServer() {
             feedback: String(body.feedback || "").trim(),
             createdAt: Date.now(),
           };
+          const slide = cleanSlide(body.slide);
+          if (slide && !isOverall(comment)) comment.slide = slide;
           const check = (page.meta?.checks || []).find((c) => c.id === body.check);
           if (check && !isOverall(comment)) comment.check = check.id;
           const onPicture = [body.x, body.y].every((n) => n !== undefined && n !== null && n !== "" && Number.isFinite(Number(n)));
