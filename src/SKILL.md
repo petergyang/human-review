@@ -204,6 +204,9 @@ One batch covers every page the user visited, grouped by file or localhost URL.
   tags; `anchor.prefix` and `anchor.suffix` give the surrounding text to
   disambiguate.
 - `kind: "element"` points at a whole block, so `quote` is its label, not body text.
+- `slide` means the page is a slide deck: `{ number, total, title }` is the slide the
+  user was looking at, counting the cover as 1. Work on that slide. Go by `title`
+  if the deck has been reordered since.
 - Copy any `staged_assets` files before you ack: `--ack` deletes them.
 - A batch with only an `overall_note` has an empty `pages` array.
 - Fix every page in `pages`, not just the first.

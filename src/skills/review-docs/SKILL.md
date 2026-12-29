@@ -50,5 +50,6 @@ npx -y human-review reply <target> c_1 "I'll cut the pause to half a second." c_
 - **`edits` are changes the user already made.** Carry `after` verbatim and never revert it.
 - **`edits_saved: true`** means plain HTML edits are already saved on disk: re-read the file and make targeted changes only for comments.
 - **`edits_saved: false`** (Markdown, localhost pages, self-rendering HTML) means you must apply every edit (`edited`, `deleted`, `moved`, `inserted`, and `after_html` formatting) to the source files yourself.
+- **`slide`** on a comment names the slide it is on in a deck, as `{ number, total, title }`, counting the cover as 1. Go by `title` if slides have moved.
 - Copy any `staged_assets` into the project's asset folder before acknowledging (`--ack` removes staged copies).
 - Stop polling when you receive `{"status": "closed"}`.

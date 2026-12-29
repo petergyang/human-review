@@ -22,7 +22,7 @@ let current = null;
  * every row it reports. Each boot re-imports the module with a cache-busting
  * query so module-level state starts fresh.
  */
-async function bootSdk(body) {
+async function bootSdk(body, { fills = "" } = {}) {
   // Every instance posts through the global `parent`. An edit still sitting in
   // a previous instance's flush timer would land in this test's capture, so
   // drain it while the old window is still the global one.
@@ -42,6 +42,14 @@ async function bootSdk(body) {
     const zero = () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0 });
     window.Range.prototype.getBoundingClientRect = zero;
     window.Range.prototype.getClientRects = () => [];
+  }
+  // Elements matching `fills` cover the window, as a slide does.
+  if (fills) {
+    const rect = window.Element.prototype.getBoundingClientRect;
+    window.Element.prototype.getBoundingClientRect = function () {
+      if (!this.matches(fills) || window.getComputedStyle(this).display === "none") return rect.call(this);
+      return { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight, width: window.innerWidth, height: window.innerHeight, x: 0, y: 0 };
+    };
   }
   if (!window.CSS) window.CSS = {};
   if (!window.CSS.escape) window.CSS.escape = (value) => String(value).replace(/[^\w-]/g, (c) => `\\${c}`);
@@ -389,6 +397,72 @@ test("editing an existing bullet after inserting one still reports under that bu
       ["Apps · li 2", "edited", "Grok step.", "Grok step.!"],
     ]
   );
+});
+
+/** Every slide in the page at once, with a see-through chapter card left on top, as real decks do. */
+const DECK = `<div id="deck">
+  <section class="card" id="a"><h2>Cover</h2></section>
+  <section class="card" id="b" inert><h2>Four moments</h2><p>One of them.</p></section>
+  <section class="card" id="c" inert><h2>Thank yous</h2></section>
+  <section class="card" id="wipe" aria-hidden="true"><h2>2027 plan</h2></section>
+</div><nav><button id="next-btn">→</button><button id="share">Share</button></nav>`;
+const settle = (ms = 120) => new Promise((resolve) => setTimeout(resolve, ms));
+const clickOn = async (window, el) => {
+  for (const type of ["mouseup", "click"]) el.dispatchEvent(new window.MouseEvent(type, { bubbles: true, cancelable: true }));
+  await settle(20);
+};
+const last = (posts, type) => posts.filter((m) => m.type === type).at(-1);
+
+test("a comment in a deck names the slide on screen, not the last one in the page", { skip }, async () => {
+  const { window, document, posts } = await bootSdk(DECK, { fills: ".card" });
+  let moved = 0;
+  document.getElementById("next-btn").addEventListener("click", () => {
+    moved += 1;
+    document.getElementById("a").setAttribute("inert", "");
+    document.getElementById("b").removeAttribute("inert");
+  });
+  assert.equal(last(posts, "eh:ready").slide.title, "Cover");
+
+  // The arrow turns the slide on a plain click, and never becomes the subject.
+  await clickOn(window, document.getElementById("next-btn"));
+  await settle();
+  assert.equal(moved, 1);
+  assert.equal(last(posts, "eh:compose"), undefined);
+  assert.deepEqual(last(posts, "eh:slide").slide, { number: 2, total: 3, title: "Four moments", selector: "#b" });
+
+  await clickOn(window, document.querySelector("#b p"));
+  const about = last(posts, "eh:compose");
+  assert.equal(about.slide.title, "Four moments");
+  assert.equal(about.quote, "Four moments · p");
+
+  // Other shared controls still take comments, filed under the slide on screen.
+  await clickOn(window, document.getElementById("share"));
+  assert.equal(last(posts, "eh:compose").slide.number, 2);
+  assert.doesNotMatch(last(posts, "eh:compose").quote, /2027 plan/);
+
+  const covers = [...document.querySelectorAll("style[data-eh-sdk]")].map((el) => el.textContent).join("");
+  assert.match(covers, /#wipe,#wipe \*[^{]*\{pointer-events:none!important\}/, "the card on top no longer takes the clicks");
+  assert.doesNotMatch(covers, /#b,/);
+});
+
+test("an ordinary page of sections is not a deck, and its buttons stay blocked", { skip }, async () => {
+  const { window, document, posts } = await bootSdk(DECK.replace(/ inert| aria-hidden="true"/g, ""));
+  let pressed = 0;
+  document.getElementById("next-btn").addEventListener("click", () => (pressed += 1));
+  await clickOn(window, document.getElementById("next-btn"));
+  assert.equal(last(posts, "eh:ready").slide, null);
+  assert.equal(pressed, 0);
+  assert.equal(last(posts, "eh:compose").slide, null);
+});
+
+test("two comments on one slide can each be found, and removing one keeps the other", { skip }, async () => {
+  const { document, posts, fromChrome } = await bootSdk(DECK, { fills: ".card" });
+  const on = (id) => ({ id, kind: "element", anchor: { selector: "#b" } });
+  fromChrome({ type: "eh:anchors", comments: [on("c_1"), on("c_2")] });
+  fromChrome({ type: "eh:activate", id: "c_1", scroll: true });
+  assert.equal(last(posts, "eh:notInView").slide.number, 2);
+  fromChrome({ type: "eh:remove", id: "c_1" });
+  assert.equal(document.getElementById("b").getAttribute("data-eh-el"), "c_2");
 });
 
 /** Type into a block the way the browser reports it. */
