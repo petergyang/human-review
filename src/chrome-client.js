@@ -6,7 +6,7 @@
  */
 import { tidy } from "./anchor-text.js";
 import { pageUrl, replacePage } from "./chrome-session.js";
-import { normalizeHref } from "./editing.js";
+import { normalizeHref, wordDiff } from "./editing.js";
 import { framePolicy } from "./frame-policy.js";
 import { agentPrompt, buildState, buildThread, clampNote, fillBox, initDictation, initTheme, initTopbar, isSwitchingSession, isUnread, makeApi, makeDraft, openTarget, renderSend, renderTargetCrumb, renderTopAgentState, setIcon, toastEdit, wantsAnswer } from "./topbar.js";
 
@@ -36,7 +36,6 @@ const state = {
   sent: false,
   orphans: new Set(),
   pollCommand: "",
-  editsExpanded: false,
   others: [],
   scroll: { x: 0, y: 0 },
   reloading: false,
@@ -234,13 +233,13 @@ function render() {
   $("targetClear").hidden = !about && !editing;
   $("targetClear").title = back ? "Stop replying" : editing ? "Stop editing" : "Comment on the whole page instead";
   $("targetClear").setAttribute("aria-label", $("targetClear").title);
-  box.placeholder = back ? (editing.state === "done" ? "Still not right? Say what to change" : "Write back to your agent…") : state.compose ? "Add a comment…" : "Add a comment, or select something on the page first";
+  box.placeholder = back ? (editing.state === "done" ? "Still not right? Say what to change" : "Write back…") : state.compose ? "Add a comment…" : "Type on the page to edit it, or add a comment here";
   $("composeAdd").disabled = !box.value.trim();
   if (!editing || back) draft.save(box.value, editing ? { comment: editing.id } : { compose: state.compose });
 
   // --- comment cards
   const list = $("cards");
-  list.textContent = "";
+  const cards = new Map();
   for (const comment of comments) {
     const card = document.createElement("div");
     card.className = `note-item doc-note${state.active === comment.id ? " active" : ""} is-${comment.state}`;
@@ -280,56 +279,18 @@ function render() {
     if (talk) card.append(talk);
     const stands = buildState(comment);
     if (stands) card.append(stands);
+    if (comment.state === "new" || comment.state === "held") card.append(askButton(comment));
     card.title = replying(comment) ? "Click to reply" : "Click to edit";
     card.addEventListener("click", () => editComment(comment.id));
-    list.append(card);
+    cards.set(comment.id, card);
   }
 
-  // --- your edits, in the same list as the comments
-  const rows = $("editList");
-  rows.textContent = "";
+  // --- your edits, as cards among the comments, in the order you made them
   $("revert").hidden = !edits.length;
-  const LIMIT = 5;
-  for (const edit of state.editsExpanded ? edits : edits.slice(0, LIMIT)) {
-    const row = document.createElement("div");
-    row.className = `note-item doc-note edit-note${edit.kind === "deleted" ? " deleted" : ""}`;
-    const label = document.createElement("span");
-    label.className = "doc-quote";
-    label.textContent = edit.label.replace(BLOCK_SUFFIX, "");
-    label.title = edit.label;
-    const kind = document.createElement("span");
-    kind.className = "sent-tag";
-    kind.textContent = `${edit.kind[0].toUpperCase()}${edit.kind.slice(1)}${edit.sent ? ", sent" : ""}`;
-    row.append(label, kind);
-    if (!edit.sent && (edit.kind === "deleted" || edit.kind === "moved")) {
-      const undo = document.createElement("button");
-      undo.type = "button";
-      undo.className = "row-undo";
-      undo.textContent = "Undo";
-      undo.title = edit.kind === "moved" ? "Put this block back where it was" : "Restore this block";
-      undo.addEventListener("click", () => undoBlock(edit.label, edit.kind));
-      row.append(undo);
-    }
-    const text = tidy((edit.kind === "deleted" ? edit.before : edit.after) || "", 600);
-    if (text) {
-      const body = document.createElement("p");
-      body.className = "note-text";
-      body.textContent = text;
-      row.append(body, clampNote(body));
-    }
-    rows.append(row);
-  }
-  if (edits.length > LIMIT) {
-    const more = document.createElement("button");
-    more.type = "button";
-    more.className = "edit-more";
-    more.textContent = state.editsExpanded ? "Show fewer" : `${edits.length - LIMIT} more…`;
-    more.addEventListener("click", () => {
-      state.editsExpanded = !state.editsExpanded;
-      render();
-    });
-    rows.append(more);
-  }
+  const open = comments.filter((c) => c.state !== "done").map((c) => ({ at: c.createdAt || 0, el: cards.get(c.id) }));
+  const typed = edits.map((e) => ({ at: e.at || 0, el: buildEdit(e) }));
+  const inOrder = [...open, ...typed].sort((x, y) => x.at - y.at).map((x) => x.el);
+  list.replaceChildren(...inOrder, ...comments.filter((c) => c.state === "done").map((c) => cards.get(c.id)));
   renderSave();
 
   // --- pages you left feedback on but are not looking at
@@ -384,7 +345,7 @@ function render() {
   send.disabled = nothingNew || busy;
   const settled = state.sent || (nothingNew && (delivered || queued || stranded));
   // The agent pill beside the button says what happens to it from here.
-  renderSend(settled ? "Sent" : "Make changes", settled ? 0 : total, comments.some(wantsAnswer));
+  renderSend(settled ? "Sent" : "Send feedback", settled ? 0 : total, comments.some(wantsAnswer));
   send.hidden = nothingNew && !settled;
 
   // If nothing is polling, the loop would otherwise dead-end silently, so hand
@@ -393,10 +354,92 @@ function render() {
   if (stranded) $("handoffCmd").textContent = agentPrompt(state.pollCommand || page.pollCommand);
 }
 
+/** The agent sees nothing until Send feedback, unless you want its answer to one comment first. */
+function askButton(comment) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "ask-agent";
+  button.textContent = "Ask agent";
+  button.title = "Get an answer to this one now. Nothing is changed until you send feedback.";
+  button.addEventListener("click", async (event) => {
+    event.stopPropagation();
+    try {
+      // Words still in the box are part of what you are asking.
+      if (state.editing === comment.id && $("composeText").value.trim()) await saveEdit();
+      if (state.editing === comment.id && $("composeText").value.trim()) return; // it did not save
+      const body = JSON.stringify({ ask: true, sessionId: state.sessionId });
+      state.page = (await api(`/api/page/${state.key}/comment/${comment.id}`, { method: "POST", body })).page;
+      if (state.editing === comment.id) cancelCompose();
+      asked = comment.id;
+      render();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+  return button;
+}
+
+const editKey = (edit) => `${edit.label}\u0000${edit.kind}`;
+
+/** Something you changed on the page itself: what it said, and what it says now. */
+function buildEdit(edit) {
+  const card = document.createElement("div");
+  card.className = `note-item doc-note edit-note${state.activeEdit === editKey(edit) ? " active" : ""}`;
+  card.dataset.edit = editKey(edit);
+
+  const label = document.createElement("span");
+  label.className = "doc-quote";
+  label.textContent = edit.label.replace(BLOCK_SUFFIX, "");
+  const kind = document.createElement("span");
+  kind.className = "sent-tag";
+  kind.textContent = edit.sent ? "Sent" : { deleted: "You deleted", moved: "You moved", inserted: "You added" }[edit.kind] || "You edited";
+  card.append(label, kind);
+
+  if (!edit.sent) {
+    const undo = document.createElement("button");
+    undo.type = "button";
+    undo.className = "row-undo";
+    undo.textContent = "Undo";
+    undo.title = edit.kind === "moved" ? "Put this block back where it was" : edit.kind === "deleted" ? "Restore this block" : edit.kind === "inserted" ? "Remove this block" : "Put the original wording back";
+    undo.addEventListener("click", (event) => {
+      event.stopPropagation();
+      undoBlock(edit);
+    });
+    card.append(undo);
+  }
+
+  const body = document.createElement("p");
+  body.className = "note-text diff";
+  const before = tidy(edit.before || "");
+  const after = tidy(edit.after || "");
+  if (edit.kind === "moved" || (edit.kind === "edited" && before === after)) {
+    body.textContent = edit.kind === "moved" ? after : `Formatting: ${after || "image"}`;
+  } else {
+    // Without the original there is nothing to compare, so show what it says now.
+    const parts = edit.kind === "edited" && !before ? [{ op: "same", text: after }] : wordDiff(before, after);
+    parts.forEach(({ op, text }, i) => {
+      const part = document.createElement(op === "same" ? "span" : op);
+      part.textContent = text;
+      body.append(...(i ? [" "] : []), part);
+    });
+  }
+  if (body.textContent) card.append(body, clampNote(body));
+
+  if (edit.kind !== "deleted") {
+    card.title = "Click to see it on the page";
+    card.addEventListener("click", () => {
+      state.activeEdit = editKey(edit);
+      toFrame({ type: "eh:showEdit", label: edit.label, after: edit.after });
+      render();
+    });
+  }
+  return card;
+}
+
 function renderSave() {
   const line = $("saveLine");
   // Only a plain HTML file is saved as you type. Everywhere else the agent
-  // applies the edits after Make changes, so there is no save to report.
+  // applies the edits after Send feedback, so there is no save to report.
   const page = state.page;
   line.hidden = !page?.edits?.length || page.kind === "url" || page.markdown || state.dynamic;
   if (line.hidden) return;
@@ -428,10 +471,9 @@ async function saveEdit() {
   const feedback = $("composeText").value.trim();
   if (replying(comment)) {
     try {
-      const body = JSON.stringify({ reply: feedback, sessionId: state.sessionId, ask: !shipping });
+      const body = JSON.stringify({ reply: feedback, sessionId: state.sessionId, ask: false });
       state.page = (await api(`/api/page/${state.key}/comment/${comment.id}`, { method: "POST", body })).page;
       state.sent = false;
-      asked = state.editing;
     } catch (err) {
       return toast(err.message);
     }
@@ -482,8 +524,9 @@ function toast(message, { action = "", onAction = null, ms = 3200 } = {}) {
 let editChain = Promise.resolve();
 
 /** Ask the editor to put the block back; the row is dropped once it confirms (eh:undone). */
-function undoBlock(label, kind) {
-  toFrame({ type: "eh:undo", label, kind });
+function undoBlock({ label, kind }) {
+  const row = (state.page?.edits || []).find((e) => e.label === label && e.kind === kind);
+  toFrame({ type: "eh:undo", label, kind, before_html: row?.before_html, after: row?.after });
 }
 
 function dropEditRow(label, kind) {
@@ -499,6 +542,7 @@ function dropEditRow(label, kind) {
 
 function setActive(id, scroll) {
   state.active = id;
+  state.activeEdit = "";
   toFrame({ type: "eh:activate", id, scroll: !!scroll });
   render();
 }
@@ -547,7 +591,7 @@ function subject() {
 }
 
 /** "Before we left · p 3" is exact for the agent. People only need the heading. */
-const BLOCK_SUFFIX = / · (new )?(p|li|ul|ol|dl|dt|dd|div|section|article|figure|figcaption|blockquote|pre|table|t[rdh]|img|svg|video|h[1-6])( \d+)?$/;
+const BLOCK_SUFFIX = / · (new )?(p|li|ul|ol|dl|dt|dd|div|section|article|figure|figcaption|blockquote|pre|table|t[rdh]|img|svg|video|h[1-6])( \d+)?( \(\d+\))?$/;
 
 /** Comments tied to a spot on the page, which is all the page can mark. A finished one marks its fix. */
 const anchored = () =>
@@ -565,10 +609,7 @@ function cancelCompose() {
   render();
 }
 
-let shipping = false; // Make changes was pressed, so nothing needs an answer first
-
-/** Enter: the agent gets this now and writes back. Nothing is edited yet. */
-/** The last comment sent. If the agent asks back, the box turns to it, unless you moved on. */
+/** The last comment you asked the agent about. If the agent asks back, the box turns to it, unless you moved on. */
 let asked = "";
 function answerNext() {
   const c = allComments().find((x) => x.id === asked);
@@ -577,6 +618,7 @@ function answerNext() {
   if (idle && here && wantsAnswer(c)) editComment(c.id);
 }
 
+/** Enter keeps the comment here with your edits. The agent gets it all on Send feedback. */
 async function commitCompose() {
   dictation.stop();
   const compose = subject();
@@ -588,7 +630,7 @@ async function commitCompose() {
   try {
     result = await api(`/api/page/${state.key}/comment`, {
       method: "POST",
-      body: JSON.stringify({ ...about, feedback, sessionId: state.sessionId, ask: !shipping }),
+      body: JSON.stringify({ ...about, feedback, sessionId: state.sessionId, ask: false }),
     });
   } catch (err) {
     return toast(err.message);
@@ -599,8 +641,8 @@ async function commitCompose() {
   state.wholePage = false;
   state.page = result.page;
   state.active = result.comment.id;
+  state.activeEdit = "";
   state.sent = false;
-  asked = result.comment.id;
   // A comment picked up from an earlier window has no live highlight to keep.
   if (compose) toFrame({ type: "eh:anchors", comments: anchored() });
   render();
@@ -665,7 +707,6 @@ window.addEventListener("message", async (event) => {
   switch (msg.type) {
     case "eh:ready": {
       showSlide(msg.slide || null);
-      toFrame({ type: "eh:anchors", comments: anchored() });
       if (state.reloading) {
         toFrame({ type: "eh:restoreScroll", x: state.scroll.x, y: state.scroll.y });
         state.reloading = false;
@@ -673,7 +714,11 @@ window.addEventListener("message", async (event) => {
       if (state.page && (state.page.markdown || state.page.feedbackOnly)) {
         // Rendered sources are editable here but never serialized over their source.
         toFrame({ type: "eh:feedbackOnly" });
-      } else {
+      }
+      // Before the highlights: a Markdown page gets your edits put back in first.
+      toFrame({ type: "eh:edits", rows: state.page?.edits || [], apply: !!state.page?.markdown });
+      toFrame({ type: "eh:anchors", comments: anchored() });
+      if (state.page && !state.page.markdown && !state.page.feedbackOnly) {
         // Hand the SDK the on-disk HTML so it can spot self-rendering pages.
         api(`/api/page/${state.key}/raw`)
           .then((raw) => {
@@ -716,11 +761,16 @@ window.addEventListener("message", async (event) => {
             after_html: msg.after_html,
             moved_after: msg.moved_after,
             moved_before: msg.moved_before,
+            inserted_after: msg.inserted_after,
+            inserted_before: msg.inserted_before,
             staged_assets: msg.staged_assets,
           }),
         })).page;
         state.sent = false;
+        state.activeEdit = editKey(msg);
+        state.active = null;
         render();
+        [...$("cards").children].find((el) => el.dataset.edit === state.activeEdit)?.scrollIntoView({ block: "nearest" });
       });
       await editChain.catch((err) => toast(err.message));
       break;
@@ -728,15 +778,24 @@ window.addEventListener("message", async (event) => {
       toast(msg.kind === "moved" ? `Moved “${tidy(msg.label, 40)}” — ⌘Z or Undo to put it back` : `Deleted “${tidy(msg.label, 40)}” — ⌘Z or Undo to restore`, {
         action: "Undo",
         ms: 8000,
-        onAction: () => undoBlock(msg.label, msg.kind),
+        onAction: () => undoBlock(msg),
       });
       break;
     case "eh:undone":
       document.querySelectorAll(".toast").forEach((el) => el.remove());
       dropEditRow(String(msg.label || ""), String(msg.kind || ""));
+      // Putting a block back drops the highlights inside it.
+      toFrame({ type: "eh:anchors", comments: anchored() });
+      break;
+    case "eh:unedited":
+      dropEditRow(String(msg.label || ""), String(msg.kind || ""));
       break;
     case "eh:undoFailed":
-      toast(msg.kind === "moved" ? "Can't put that one back after a reload — drag it where you want it" : "Can't restore that one after a reload");
+      toast(
+        msg.kind === "moved" ? "Can't put that one back after a reload — drag it where you want it"
+        : msg.kind === "deleted" ? "Can't restore that one after a reload"
+        : "Can't undo that one here. Change it on the page instead"
+      );
       break;
     case "eh:asset":
       try {
@@ -835,9 +894,7 @@ $("composeText").addEventListener("keydown", (event) => {
 });
 
 $("send").addEventListener("click", async () => {
-  shipping = true;
   if ($("composeText").value.trim()) await commitCompose();
-  shipping = false;
   if ($("composeText").value.trim()) return; // it did not save, and a toast says why
   try {
     await api(`/api/page/${state.key}/send`, {
@@ -952,10 +1009,10 @@ const topbar = initTopbar({
   mode: "docs",
   onEnd: endReview,
   shortcuts: [
-    ["Send comment", "↵"],
+    ["Add comment", "↵"],
     ["Dismiss comment", "Esc"],
     ["Undo a delete or move", "⌘", "Z"],
-    ["Make changes", "⌘", "↵"],
+    ["Send feedback", "⌘", "↵"],
   ],
 });
 initTheme("light");

@@ -5,7 +5,7 @@ description: Open an HTML file, Markdown file, or localhost page in the browser 
 
 # review-docs
 
-Open an HTML file, Markdown file, or localhost web page in the browser using `human-review` so the user can edit text inline, rearrange blocks, paste images, and leave anchored comments. You answer under each comment, then make every change at once.
+Open an HTML file, Markdown file, or localhost web page in the browser using `human-review` so the user can edit text inline, rearrange blocks, paste images, and leave anchored comments. Everything stays in the browser until the user presses **Send feedback**. **Edit nothing before that.**
 
 ## Using MCP (preferred when configured)
 
@@ -25,15 +25,15 @@ If the `human-review` MCP server is connected, use its tools directly:
    ```sh
    npx -y human-review poll <path-or-localhost-url>
    ```
-3. Answer messages as they come (below). On `status: "feedback"`, apply the batch, reply to each comment, then acknowledge and wait for the next pass:
+3. Edit nothing while you wait. Answer messages if any come (below). On `status: "feedback"`, apply the batch, reply to each comment, then acknowledge and wait for the next pass:
    ```sh
    npx -y human-review poll <path-or-localhost-url> --ack
    ```
    Use `npx -y human-review status <target>` to check without blocking.
 
-## Talking it through first
+## If the user asks you first
 
-The user's comments reach you as they write them, as `status: "message"`. **Edit nothing yet.** Answer every message, then poll again without `--ack`:
+The user can press **Ask agent** on one comment to get your answer before sending. It arrives as `status: "message"`. **Do not touch the file or its source, even if the comment asks for a change.** Answer every message, then poll again without `--ack`:
 
 ```sh
 npx -y human-review reply <target> c_1 "I'll cut the pause to half a second." c_2 "Two options: 1. ... 2. ..."
@@ -43,7 +43,7 @@ npx -y human-review reply <target> c_1 "I'll cut the pause to half a second." c_
 - They ask a question or want ideas: look at the exact spot, then offer two or three short numbered options.
 - `thread` holds what was said so far. Answer the last entry.
 
-`status: "feedback"` means the user pressed **Make changes**. Do what each comment's `thread` settled on, then reply under each comment with what you did, then acknowledge. Write `c_1@"a few words of the new text"` so clicking the comment jumps to the fix. Put `--open` right after the reply to a comment you left alone because it still needs an answer.
+`status: "feedback"` means the user pressed **Send feedback**. Do what each comment's `thread` settled on, then reply under each comment with what you did, then acknowledge. Write `c_1@"a few words of the new text"` so clicking the comment jumps to the fix. Put `--open` right after the reply to a comment you left alone because it still needs an answer.
 
 ## Rules
 

@@ -106,7 +106,7 @@ const ask = (port, token, opened, body) =>
   request(port, token, { method: "POST", route: `/api/page/${opened.key}/comment`, body: { ask: true, sessionId: opened.sessionId, ...body } }).then(j);
 const page = (port, token, opened) => request(port, token, { route: `/api/page/${opened.key}?session=${opened.sessionId}` }).then(j);
 
-test("a comment reaches the agent at once, gets an answer, and is only changed on Make changes", async (t) => {
+test("an asked comment reaches the agent at once, gets an answer, and is only changed on Send", async (t) => {
   const file = htmlFile("talk.html");
   const { port, token, dispose } = await start(0);
   t.after(() => dispose());
@@ -310,4 +310,50 @@ test("a comment in a deck reaches the agent with its slide, in the conversation 
   await send(port, token, opened.key, opened.sessionId);
   const batch = await poll(port, token, file).promise;
   assert.deepEqual(batch.pages[0].comments.map((c) => c.slide), [expected, undefined]);
+});
+
+test("comments and edits on a doc stay in the browser until Send, unless one is asked about", async (t) => {
+  const file = htmlFile("held.html");
+  const { port, token, dispose } = await start(0);
+  t.after(() => dispose());
+  const opened = await open(port, token, file);
+  const post = (route, body) => request(port, token, { method: "POST", route: `/api/page/${opened.key}/${route}`, body: { sessionId: opened.sessionId, ...body } });
+  let waiting = poll(port, token, file);
+  await sleep(30);
+
+  await post("edit", { label: "p 1", kind: "edited", before: "Alpha", after: "Alpha two" });
+  const { comment: first } = j(await post("comment", { kind: "selection", quote: "Alpha", feedback: "Cut this", ask: false }));
+  const { comment: second } = j(await post("comment", { kind: "selection", quote: "Beta", feedback: "Which is better?", ask: false }));
+  await sleep(60);
+  assert.equal(waiting.settled, false, "nothing reaches the agent");
+
+  // Ask agent hands over that one comment, as it stands.
+  await post(`comment/${second.id}`, { ask: true });
+  const asked = await waiting.promise;
+  assert.equal(asked.status, "message");
+  assert.deepEqual(asked.messages.map((m) => m.id), [second.id]);
+  assert.match(asked.next_step, /presses Send feedback/);
+  await reply(port, token, file, [{ id: second.id, text: "1. This 2. That" }]);
+
+  // Writing back is held too.
+  waiting = poll(port, token, file);
+  await sleep(30);
+  await post(`comment/${second.id}`, { reply: "2", ask: false });
+  await sleep(60);
+  assert.equal(waiting.settled, false);
+  assert.equal((await page(port, token, opened)).comments.find((c) => c.id === second.id).state, "held");
+
+  await send(port, token, opened.key, opened.sessionId);
+  const batch = await waiting.promise;
+  assert.equal(batch.pages[0].edits.length, 1);
+  assert.deepEqual(batch.pages[0].comments.map((c) => c.id), [first.id, second.id]);
+  assert.equal(batch.pages[0].comments[1].thread.at(-1).text, "2");
+
+  // Said while the agent was already working: the ack must not close it.
+  await post(`comment/${first.id}`, { reply: "Keep half of it", ask: false });
+  assert.equal((await page(port, token, opened)).unsent.comments, 1);
+  await request(port, token, { method: "POST", route: "/api/ack", body: { target: file } });
+  const after = await page(port, token, opened);
+  assert.deepEqual(after.comments.map((c) => [c.id, c.state]), [[first.id, "held"]]);
+  assert.deepEqual(after.done.map((c) => c.id), [second.id]);
 });

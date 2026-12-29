@@ -295,13 +295,14 @@ export function createServer() {
 
   /**
    * Messages the agent has not answered, as one payload, or null. They are a
-   * conversation: nothing is edited until the reviewer presses Make changes.
+   * conversation: nothing is edited until the reviewer presses the send button.
    */
   function takeMessages(entryKey) {
     const waiting = store.waitingOn(entryKey).filter((c) => (c.tries || 0) < MESSAGE_TRIES);
     if (!waiting.length) return null;
     const entry = store.page(entryKey);
     const target = entry.kind === "url" ? entry.url : entry.file;
+    const button = (entry.mode || "docs") === "docs" ? "Send feedback" : "Make changes";
     const messages = waiting.map((c) => {
       const { key } = store.findComment(c.id);
       const page = store.page(key);
@@ -326,9 +327,9 @@ export function createServer() {
       next_step:
         "The user is talking with you while they review. Answer every message, using the last entry in `thread` when there is one: " +
         `\`${replyCommand(target)}\` (more <id> "<text>" pairs can follow; with MCP, call reply_to_comments). ` +
-        "Do NOT edit anything yet. If they ask for a change, say in one or two plain sentences what you will do. " +
+        "Do NOT edit anything yet: not this file, and not its source. If they ask for a change, say in one or two plain sentences what you will do. " +
         "If they ask a question or want ideas, look at the exact spot first, then offer two or three short numbered options. " +
-        "The changes come later as `status: feedback`, when the user presses Make changes. " +
+        `The changes come later as \`status: feedback\`, when the user presses ${button}. ` +
         "Then run the same poll command again, without --ack, and keep waiting.",
     };
   }
@@ -355,6 +356,7 @@ export function createServer() {
   function stateOf(c, coverage, isDone) {
     if (isDone) return "done";
     if (c.waiting) return c.tries ? "replying" : "sent";
+    if (c.held) return "held";
     if (coverage.ids.has(c.id)) return "working";
     return c.tries || c.thread?.length ? "open" : "new";
   }
@@ -395,6 +397,8 @@ export function createServer() {
     return { ids, sentAt };
   }
 
+  /** Not with the agent yet, or written back on since. */
+  const isUnsent = (c, ids) => !ids.has(c.id) || !!c.held;
   const isSentEdit = (edit, coverage) => (edit.updatedAt || edit.at || 0) < coverage.sentAt;
   const hasUnsentTriage = (page, coverage) => {
     if (!page || page.mode !== "photo") return false;
@@ -468,7 +472,7 @@ export function createServer() {
       const page = store.page(k);
       if (!page) continue;
       const coverage = coverageFor(k);
-      comments += page.comments.filter((c) => !coverage.ids.has(c.id)).length;
+      comments += page.comments.filter((c) => isUnsent(c, coverage.ids)).length;
       edits += page.edits.filter((e) => !isSentEdit(e, coverage)).length;
       if (page.mode === "photo") {
         isPhoto = true;
@@ -644,7 +648,7 @@ export function createServer() {
       const covered = already.filter((entry) => entry.key === key);
       const coveredIds = new Set(covered.flatMap((entry) => entry.ids));
       const coveredUntil = covered.reduce((max, entry) => Math.max(max, entry.sentAt || 0), 0);
-      const fresh = page.comments.filter((c) => !coveredIds.has(c.id));
+      const fresh = page.comments.filter((c) => isUnsent(c, coveredIds));
       const overall = fresh.filter(isOverall);
       const comments = fresh.filter((c) => !isOverall(c));
       const edits = page.edits.filter((e) => (e.updatedAt || e.at || 0) >= coveredUntil);
@@ -694,7 +698,7 @@ export function createServer() {
       const page = store.page(key);
       if (!page) continue;
       const coverage = coverageFor(key);
-      const count = page.comments.filter((c) => !coverage.ids.has(c.id)).length + page.edits.filter((e) => !isSentEdit(e, coverage)).length;
+      const count = page.comments.filter((c) => isUnsent(c, coverage.ids)).length + page.edits.filter((e) => !isSentEdit(e, coverage)).length;
       if (!count) continue;
       out.push({
         key,
@@ -722,7 +726,7 @@ export function createServer() {
       const covered = already.filter((entry) => entry.key === entryPage.key);
       const coveredIds = new Set(covered.flatMap((entry) => entry.ids));
       const coveredUntil = covered.reduce((max, entry) => Math.max(max, entry.sentAt || 0), 0);
-      const comments = entryPage.comments.filter((c) => !coveredIds.has(c.id));
+      const comments = entryPage.comments.filter((c) => isUnsent(c, coveredIds));
       const triageDirty =
         mode === "photo" &&
         !!entryPage.triageUpdatedAt &&
@@ -917,7 +921,11 @@ export function createServer() {
     const carried = new Set(record.cleanup.flatMap((entry) => entry.ids));
     for (const c of store.waitingOn(entryKey)) if (carried.has(c.id)) delete c.waiting;
     for (const { key, ids } of record.cleanup) {
-      for (const c of store.page(key)?.comments || []) if (ids.includes(c.id)) delete c.keepOpen;
+      for (const c of store.page(key)?.comments || []) {
+        if (!ids.includes(c.id)) continue;
+        delete c.keepOpen;
+        delete c.held;
+      }
     }
     batches.set(entryKey, record);
     record.delivered = deliver(entryKey, record.batch);
@@ -956,7 +964,9 @@ export function createServer() {
       // The agent is acking the batch it had, which a newer Send has since
       // queued behind. Clear that one; the new batch is delivered untouched.
       if (!pending.priorCleanup) return false;
-      const prior = pending.priorCleanup;
+      // A comment written back on since is in the new batch too, so it is not finished.
+      const again = new Set(pending.cleanup.flatMap((entry) => entry.ids));
+      const prior = pending.priorCleanup.map((entry) => ({ ...entry, ids: entry.ids.filter((id) => !again.has(id)) }));
       pending.priorCleanup = null;
       batches.set(entryKey, pending);
       store.setBatch(entryKey, pending);
@@ -1144,7 +1154,7 @@ export function createServer() {
       ...(session?.own ? { own: true } : {}),
       edits: page.edits.map((e) => ({ ...e, sent: isSentEdit(e, coverage) })),
       unsent: {
-        comments: page.comments.filter((c) => !coverage.ids.has(c.id)).length,
+        comments: page.comments.filter((c) => isUnsent(c, coverage.ids)).length,
         edits: page.edits.filter((e) => !isSentEdit(e, coverage)).length,
       },
       canRevert: mode === "docs" && page.kind !== "url" && typeof page.pristine === "string" && page.pristine.length > 0,
@@ -1692,14 +1702,16 @@ export function createServer() {
         if (action === "comment" && req.method === "POST" && tail) {
           const body = await readBody(req);
           const text = String(body.reply || "").trim();
-          if (!text) return json(res, 400, { error: "empty reply" });
+          if (!text && !body.ask) return json(res, 400, { error: "empty reply" });
           const session = sessions.get(body.sessionId);
-          const comment = store.addMessage(key, tail, "user", text);
+          const ask = body.ask !== false;
+          // Asking without new words hands over the comment as it stands.
+          const known = store.page(key).comments.find((c) => c.id === tail);
+          const comment = text ? store.addMessage(key, tail, "user", text, { ask }) : known && store.markAsked(known);
           if (!comment) return json(res, 404, { error: "unknown comment" });
           comment.entry = session?.entryKey || comment.entry || key;
-          if (body.ask === false) delete comment.waiting;
           store.save();
-          deliverMessages(comment.entry);
+          if (ask) deliverMessages(comment.entry);
           return json(res, 200, { comment, page: pageState(key, session) });
         }
 

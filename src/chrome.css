@@ -285,8 +285,6 @@ body.collapsed .rail { display: none; }
 .edit-row .kind { color: var(--muted); font-size: 13px; white-space: nowrap; }
 .row-undo { color: var(--accent-text); font-size: 13px; }
 .row-undo:hover, .other-row:hover .label { text-decoration: underline; text-underline-offset: 3px; }
-.edit-more { width: 100%; min-height: 36px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; text-align: left; }
-.edit-more:hover { color: var(--fg); }
 
 
 /* ------------------------------------------------------ handoff */

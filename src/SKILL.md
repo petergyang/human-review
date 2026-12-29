@@ -34,15 +34,17 @@ keeping its formatting syntax.
    npx -y human-review http://localhost:3000/wiki
    ```
 
-3. Wait for feedback. This command waits until the user writes to you in the
-   browser, then prints what they sent and exits:
+3. Wait for feedback. **Edit nothing while you wait.** The user is still reviewing, and
+   you have no changes to make until `status: "feedback"` arrives. This command waits
+   until the user sends you something from the browser, then prints it and exits:
 
    ```sh
    npx -y human-review poll path/to/file.html
    ```
 
-   The command exits when the user writes a comment, presses Make changes,
-   or ends the review.
+   The command exits when the user presses the send button (Send feedback on a
+   doc or photo, Make changes on a video), asks you about a comment, or ends the review.
+   On a doc, comments and direct edits stay in the browser until then.
    There is nothing to re-run, no interval to poll on, and no `--timeout` to
    add. It survives the local server restarting, and feedback is saved even
    if the poll dies, so nothing is ever lost. How you wait depends on your
@@ -77,8 +79,9 @@ keeping its formatting syntax.
    appears after 12 hours; run `status` and start the wait again if the
    review is still open.
 
-4. **`status: "message"`: talk, don't edit.** The user is thinking out loud
-   while they review. Answer every message under its comment, then start the
+4. **`status: "message"`: talk, don't edit.** The user wants your answer to a
+   comment before deciding: on a doc they pressed Ask agent, on a video they wrote
+   a comment. Do not touch the file or its source, even if they ask for a change. Answer every message under its comment, then start the
    poll again without `--ack`:
 
    ```sh
@@ -90,7 +93,7 @@ keeping its formatting syntax.
    two or three short numbered options. `thread` holds what was said so far;
    answer its last entry.
 
-5. **`status: "feedback"`: make the changes.** The user pressed Make changes.
+5. **`status: "feedback"`: make the changes.** The user pressed the send button.
    Apply everything in the batch, doing what each comment's `thread` settled
    on. Then reply under each comment with what you did, one short line each,
    and start the next poll with `--ack`, which marks this batch done:
