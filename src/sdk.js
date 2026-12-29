@@ -414,11 +414,52 @@ const bootElements = new WeakSet();
 /** Blocks the user created. They report as `inserted`, never under a sibling's positional label. */
 const insertedBlocks = new WeakSet();
 let insertedCount = 0;
+/**
+ * Two cards under one heading each hold a lone paragraph, and both would be
+ * "Pricing · p". An edit row is keyed on its label, so the second edit would
+ * overwrite the first. Blocks after the first get a number, in page order, so
+ * it comes out the same after a reload.
+ */
+const repeats = new WeakMap();
+/** The block behind each label handed out so far. */
+const byLabel = new Map();
+function pinLabel(el, label) {
+  pinnedLabels.set(el, label);
+  byLabel.set(label, el);
+}
+function snapshotRepeats() {
+  const seen = new Map();
+  let heading = "";
+  for (const el of document.body.querySelectorAll("*")) {
+    if (isOurs(el)) continue;
+    if (/^h[1-6]$/i.test(el.tagName)) {
+      if (el.textContent.trim()) heading = clip(el.textContent, 26);
+      continue;
+    }
+    const twins = bootChildren.get(el.parentElement)?.filter((c) => c.tagName === el.tagName) || [];
+    const key = `${heading || clip(el.textContent)}|${el.tagName}|${twins.length > 1 ? twins.indexOf(el) : ""}`;
+    const count = (seen.get(key) || 0) + 1;
+    seen.set(key, count);
+    if (count > 1) repeats.set(el, count);
+  }
+}
 function snapshotOrder() {
   for (const el of [document.body, ...document.body.querySelectorAll("*")]) {
     bootElements.add(el);
     if (el.children.length > 1 && !isOurs(el)) bootChildren.set(el, [...el.children]);
   }
+  snapshotRepeats();
+}
+
+/** The block an edit row is about, also after a reload. */
+function blockFor(label, text) {
+  const known = byLabel.get(label);
+  if (known && known.isConnected) return known;
+  const all = [...document.body.querySelectorAll("*")].filter((el) => !isOurs(el));
+  for (const el of all) if (targetFor(el)?.label === label) return targetFor(el).el;
+  // A heading is named by its own words, and those may be what changed.
+  const words = clip(text, Infinity);
+  return (words && all.find((el) => isBlock(el) && clip(el.textContent, Infinity) === words)) || null;
 }
 
 /** The block a hover/edit belongs to, plus a human label for the edit list. */
@@ -450,7 +491,7 @@ function targetFor(node) {
       insertedCount += 1;
       insertedBlocks.add(block);
       const name = `new ${tag} ${insertedCount}`;
-      pinnedLabels.set(block, heading ? `${clip(heading, 26)} · ${name}` : name);
+      pinLabel(block, heading ? `${clip(heading, 26)} · ${name}` : name);
       return { el: block, label: pinnedLabels.get(block), authored: false };
     }
     // Siblings of the same tag would otherwise share a label and collapse into
@@ -461,7 +502,8 @@ function targetFor(node) {
     const siblings = booted && booted.includes(block) ? booted : live;
     const twins = siblings.filter((c) => c.tagName === block.tagName);
     const ordinal = twins.length > 1 ? ` ${twins.indexOf(block) + 1}` : "";
-    pinnedLabels.set(block, heading ? `${clip(heading, 26)} · ${tag}${ordinal}` : clip(block.textContent, 40) || tag);
+    const repeat = repeats.has(block) ? ` (${repeats.get(block)})` : "";
+    pinLabel(block, `${heading ? `${clip(heading, 26)} · ${tag}${ordinal}` : clip(block.textContent, 40) || tag}${repeat}`);
   }
   return { el: block, label: pinnedLabels.get(block), authored: false };
 }
@@ -621,12 +663,17 @@ function flushSave() {
  * label+kind and only the latest `after` matters, so coalescing loses nothing.
  */
 const editQueue = new Map();
+/** Rows the chrome already shows. */
+const reported = new Set();
 let editTimer = null;
 
 function flushEdits() {
   clearTimeout(editTimer);
   editTimer = null;
-  for (const payload of editQueue.values()) post("eh:edit", payload);
+  for (const [key, payload] of editQueue) {
+    reported.add(key);
+    post("eh:edit", payload);
+  }
   editQueue.clear();
 }
 
@@ -636,6 +683,8 @@ function queueEdit(payload) {
   // text and markup both match the original says nothing; don't send it.
   if (payload.kind === "edited" && payload.before !== undefined && payload.before === payload.after && payload.before_html === payload.after_html && !payload.staged_assets) {
     editQueue.delete(key);
+    // Typed back to how it was: the row already on show no longer holds.
+    if (reported.delete(key)) post("eh:unedited", { label: payload.label, kind: payload.kind });
     return;
   }
   const queued = editQueue.get(key);
@@ -977,7 +1026,7 @@ function boot() {
    */
   const undoStack = []; // [{ kind, el, parent, next, label, at }]
   const remember = (entry) => {
-    undoStack.push({ ...entry, at: Date.now() });
+    undoStack.push({ at: Date.now(), ...entry });
     if (undoStack.length > 50) undoStack.shift();
   };
   /** Timestamp of the last keystroke, so ⌘Z after typing stays the browser's own undo. */
@@ -1022,6 +1071,11 @@ function boot() {
     const prev = undo.prev && undo.prev.parentNode === undo.parent ? undo.prev : null;
     undo.parent.insertBefore(undo.el, next || (prev ? prev.nextSibling : null));
     undo.el.style.opacity = "";
+    // Typing over it emptied the block before it went, so refill it.
+    const original = undo.merged ? parseBlock(originalHtml.get(undo.el) || "") : null;
+    if (original) takeOn(undo.el, original);
+    editQueue.delete(`${label}\u0000${kind}`);
+    reported.delete(`${label}\u0000${kind}`);
     // The chrome drops the row on eh:undone; the block is back to its captured
     // original, so there is nothing new to report — only the file to write again.
     flushSave();
@@ -1037,6 +1091,60 @@ function boot() {
       originalText.set(el, el.textContent);
       originalHtml.set(el, blockHtml(el));
     }
+  };
+
+  /**
+   * The rows from before a reload. The blocks get their first wording back as
+   * their `before`, so more typing still compares against the real original.
+   * A page rendered from Markdown loads without the edits, so they go back in.
+   */
+  const resumeEdits = (rows, apply) => {
+    for (const row of rows) {
+      if (row.kind !== "edited" || row.truncated || typeof row.before !== "string" || !row.before_html) continue;
+      const el = blockFor(row.label, row.after);
+      if (!el) continue;
+      const text = clip(el.textContent, Infinity);
+      const original = parseBlock(row.before_html);
+      if (apply && original && original.tagName === el.tagName && blockHtml(el) === row.before_html) {
+        const edited = parseBlock(row.after_html || "");
+        if (!edited || edited.tagName !== el.tagName) continue;
+        takeOn(el, edited);
+      } else if (text !== clip(row.after, Infinity)) continue;
+      originalText.set(el, row.before);
+      originalHtml.set(el, row.before_html);
+      pinLabel(el, row.label);
+      reported.add(`${row.label}\u0000edited`);
+    }
+  };
+
+  const parseBlock = (html) => {
+    const holder = document.createElement("template");
+    holder.innerHTML = html;
+    return holder.content.childElementCount === 1 ? holder.content.firstElementChild : null;
+  };
+  /** Same element, other content: its label and place on the page survive. */
+  const takeOn = (el, source) => {
+    for (const { name } of [...el.attributes]) if (!source.hasAttribute(name)) el.removeAttribute(name);
+    for (const { name, value } of [...source.attributes]) el.setAttribute(name, value);
+    el.replaceChildren(...[...source.childNodes].map((n) => document.importNode(n, true)));
+  };
+
+  /** Undo on an edit or an added block, from its card. */
+  const undoEdit = ({ label, kind, before_html: beforeHtml, after }) => {
+    const el = blockFor(label, after);
+    const original = kind === "edited" && beforeHtml ? parseBlock(beforeHtml) : null;
+    if (!el || (kind === "edited" && (!original || original.tagName !== el.tagName))) {
+      post("eh:undoFailed", { label, kind });
+      return;
+    }
+    userEdited = true;
+    if (kind === "inserted") el.remove();
+    else takeOn(el, original);
+    editQueue.delete(`${label}\u0000${kind}`);
+    reported.delete(`${label}\u0000${kind}`);
+    if (pending) clearPending();
+    flushSave();
+    post("eh:undone", { label, kind });
   };
 
   /**
@@ -1056,7 +1164,7 @@ function boot() {
     }
     // It replaces the paragraph, so it is that paragraph edited, not a new block.
     insertedBlocks.delete(created);
-    pinnedLabels.set(created, source.label);
+    pinLabel(created, source.label);
     if (!originalText.has(created) && originalText.has(source.el)) {
       originalText.set(created, originalText.get(source.el));
       originalHtml.set(created, originalHtml.get(source.el));
@@ -1187,7 +1295,8 @@ function boot() {
       const target = blocks[0] || targetFor(event.target);
       if (target) captureOriginal(target.el);
       for (const block of blocks) captureOriginal(block.el);
-      affected = blocks.length > 1 ? blocks : null;
+      // Where each one sits, in case it is swallowed and wanted back.
+      affected = blocks.length > 1 ? blocks.map((b) => ({ ...b, parent: b.el.parentNode, prev: b.el.previousSibling, next: b.el.nextSibling })) : null;
     },
     true
   );
@@ -1697,6 +1806,13 @@ function boot() {
   document.addEventListener("input", (event) => {
     if (isOurs(event.target)) return;
     lastInputAt = Date.now();
+    // The browser's own undo brought a swallowed block back: it is not deleted.
+    for (const entry of undoStack.filter((e) => e.merged && e.el.isConnected)) {
+      undoStack.splice(undoStack.indexOf(entry), 1);
+      const key = `${entry.label}\u0000deleted`;
+      editQueue.delete(key);
+      if (reported.delete(key)) post("eh:unedited", { label: entry.label, kind: "deleted" });
+    }
     // A drop fires deleteByDrag/insertFromDrop input events whose selection
     // points anywhere; finalizeImageDrag writes the real rows instead.
     if (dragging) return;
@@ -1713,7 +1829,11 @@ function boot() {
       for (const block of blocks) {
         if (block.el.isConnected) emitBlockEdit(block.el, block.label);
         else if (insertedBlocks.has(block.el)) editQueue.delete(`${block.label}\u0000inserted`);
-        else queueEdit({ label: block.label, kind: "deleted", before: originalText.get(block.el), after: "", before_html: originalHtml.get(block.el), after_html: "" });
+        else {
+          // `at: 0` leaves ⌘Z to the browser, whose undo covers typing.
+          remember({ kind: "deleted", ...block, merged: true, at: 0 });
+          queueEdit({ label: block.label, kind: "deleted", before: originalText.get(block.el), after: "", before_html: originalHtml.get(block.el), after_html: "" });
+        }
       }
       scheduleSave();
       return;
@@ -1839,8 +1959,19 @@ function boot() {
         pendingPastes.delete(msg.id);
         break;
       case "eh:undo":
-        restoreBlock(String(msg.label || ""), String(msg.kind || ""));
+        if (msg.kind === "edited" || msg.kind === "inserted") undoEdit(msg);
+        else restoreBlock(String(msg.label || ""), String(msg.kind || ""));
         break;
+      case "eh:edits":
+        resumeEdits(Array.isArray(msg.rows) ? msg.rows : [], !!msg.apply);
+        break;
+      case "eh:showEdit": {
+        const el = blockFor(String(msg.label || ""), String(msg.after || ""));
+        if (!el) break;
+        place(els.activeBox, el);
+        el.scrollIntoView({ block: "center", behavior: "smooth" });
+        break;
+      }
       default:
         break;
     }

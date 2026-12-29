@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { linkStyleFixup, listCommandFor, listStyleFixup, normalizeHref } from "../src/editing.js";
+import { linkStyleFixup, listCommandFor, listStyleFixup, normalizeHref, wordDiff } from "../src/editing.js";
 
 test("list markers typed at the start of a line convert to the right list", () => {
   assert.equal(listCommandFor("-"), "insertUnorderedList");
@@ -72,4 +72,16 @@ test("executable and unknown schemes are rejected outright", () => {
   assert.equal(normalizeHref("data:text/html,<script>x</script>"), "");
   assert.equal(normalizeHref("vbscript:x"), "");
   assert.equal(normalizeHref(""), "");
+});
+
+test("wordDiff marks the changed words and keeps only nearby context", () => {
+  assert.deepEqual(wordDiff("Send the first email", "Mail the first email"), [
+    { op: "del", text: "Send" },
+    { op: "ins", text: "Mail" },
+    { op: "same", text: "the first email" },
+  ]);
+  assert.deepEqual(wordDiff("a b c", "a b c"), [{ op: "same", text: "a b c" }]);
+  assert.deepEqual(wordDiff("gone", ""), [{ op: "del", text: "gone" }]);
+  const long = Array.from({ length: 30 }, (_, i) => `w${i}`).join(" ");
+  assert.deepEqual(wordDiff(`${long} old`, `${long} new`)[0], { op: "same", text: "… w24 w25 w26 w27 w28 w29" });
 });

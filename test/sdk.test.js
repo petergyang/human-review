@@ -390,3 +390,53 @@ test("editing an existing bullet after inserting one still reports under that bu
     ]
   );
 });
+
+/** Type into a block the way the browser reports it. */
+function retype(window, document, el, text) {
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  range.collapse(false);
+  const sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+  el.dispatchEvent(new window.Event("beforeinput", { bubbles: true }));
+  el.firstChild.nodeValue = text;
+  el.dispatchEvent(new window.Event("input", { bubbles: true }));
+}
+
+test("lone paragraphs in two cards under one heading get a row each", { skip }, async () => {
+  const { window, document, posts, fromChrome } = await bootSdk("<h2>Pricing</h2><div><p>Free.</p></div><div><p>Team.</p></div>");
+  const [free, team] = document.querySelectorAll("p");
+  retype(window, document, team, "Team!");
+  retype(window, document, free, "Free!");
+  fromChrome({ type: "eh:flush" });
+  assert.deepEqual(rows(posts).map((r) => [r.label, r.before]), [["Pricing · p (2)", "Team."], ["Pricing · p", "Free."]]);
+});
+
+test("an edit can be undone from its card, and typing it back drops the card", { skip }, async () => {
+  const { window, document, posts, fromChrome } = await bootSdk("<h2>Goals</h2><p>Ship it.</p>");
+  const p = document.querySelector("p");
+  retype(window, document, p, "Ship it now.");
+  fromChrome({ type: "eh:flush" });
+  const row = posts.find((m) => m.type === "eh:edit");
+  fromChrome({ ...row, type: "eh:undo" });
+  assert.equal(p.textContent, "Ship it.");
+  assert.ok(posts.some((m) => m.type === "eh:undone" && m.label === row.label));
+
+  retype(window, document, p, "Ship it soon.");
+  fromChrome({ type: "eh:flush" });
+  retype(window, document, p, "Ship it.");
+  assert.ok(posts.some((m) => m.type === "eh:unedited" && m.label === row.label));
+});
+
+test("a rendered page gets its unsent edits back after a reload, against the first wording", { skip }, async () => {
+  const { window, document, posts, fromChrome } = await bootSdk("<h2>Goals</h2><p>Ship it.</p>");
+  const row = { label: "Goals · p", kind: "edited", before: "Ship it.", after: "Ship it now.", before_html: "<p>Ship it.</p>", after_html: "<p>Ship it now.</p>" };
+  fromChrome({ type: "eh:feedbackOnly" });
+  fromChrome({ type: "eh:edits", rows: [row], apply: true });
+  const p = document.querySelector("p");
+  assert.equal(p.textContent, "Ship it now.");
+  retype(window, document, p, "Ship it today.");
+  fromChrome({ type: "eh:flush" });
+  assert.equal(rows(posts).at(-1).before, "Ship it.");
+});
