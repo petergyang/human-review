@@ -209,8 +209,11 @@
 .doc-note { grid-template-columns: 1fr auto auto; gap: 2px 8px; }
 .doc-note .note-text { grid-column: 1 / -1; }
 .doc-quote { min-width: 0; min-height: 24px; overflow: hidden; color: var(--accent-text); font-size: 13px; font-weight: 550; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
-.edit-note, .edit-note:hover { background: none; cursor: default; }
-.edit-note.deleted .note-text { color: var(--muted); text-decoration: line-through; }
+.diff del { color: var(--muted); text-decoration-color: var(--danger); }
+.diff ins { border-radius: 3px; background: color-mix(in srgb, var(--accent) 30%, transparent); text-decoration: none; }
+.ask-agent { grid-column: 1 / -1; justify-self: start; min-height: 24px; color: var(--accent-text); font-size: 13px; font-weight: 550; }
+.ask-agent:hover { text-decoration: underline; text-underline-offset: 3px; }
+@media (hover: hover) { .doc-note:not(.active, :hover, :focus-within) .ask-agent { display: none; } }
 #yours .rail-head { margin-bottom: 6px; }
 #yours .rail-head .rail-title, #othersBox .rail-title { margin-bottom: 0; }
 

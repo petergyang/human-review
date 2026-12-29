@@ -80,17 +80,19 @@ Run as a local MCP server in Claude Code, Codex, Antigravity, or Cursor:
 }
 ```
 
-Human Review opens the file in your browser. Make direct edits, leave comments, and press Enter. Your agent answers under each comment with its plan or some ideas, and you can write back. Nothing changes until you click **Make changes**. Then your agent makes every change in one go and says what it did under each comment.
+Human Review opens the file in your browser. On a doc, type on the page to change the copy yourself. Each edit shows up on the right as a card with the old and new wording, next to your comments. Your agent sees nothing until you click **Send feedback**. Then it makes every change in one go and says what it did under each comment. Want its take on a comment first? Click **Ask agent** on that comment, and it answers without changing anything.
 
-In Claude Code, the agent waits in the background and picks up your feedback the moment you press Enter. In Codex and other agents, it waits during its turn; if the turn already ended, send a message and it picks the feedback up. Closing the tab doesn't end the review. Open the page again and everything is where you left it, including a half-typed comment. End review in the menu releases the agent.
+On a video, your agent answers each comment as you press Enter, and changes nothing until you click **Make changes**.
+
+In Claude Code, the agent waits in the background and picks up your feedback the moment you send it. In Codex and other agents, it waits during its turn; if the turn already ended, send a message and it picks the feedback up. Closing the tab doesn't end the review. Open the page again and everything is where you left it, including a half-typed comment. End review in the menu releases the agent.
 
 To open a file yourself, run `npx -y human-review` on its own. Choose a file or drag one in, and paste the prompt it shows you into your agent when you want answers.
 
-Note: For HTML files, direct edits and resizes save automatically, so closing the tab doesn't undo them. Revert edits puts the file back. For Markdown and localhost pages, click Make changes so your agent can apply them to the source.
+Note: For HTML files, direct edits and resizes save automatically, so closing the tab doesn't undo them. Revert edits puts the file back. For Markdown and localhost pages, click Send feedback so your agent can apply them to the source.
 
 ## What this skill lets you do
 
-- **Edit text directly and tweak basic formatting** (e.g., bold, italic).
+- **Edit text directly and tweak basic formatting** (e.g., bold, italic). Every edit gets a card with the old and new wording, and its own Undo.
 - **Make bulleted and numbered lists** — type `- ` or `1. ` at the start of a line, or press ⌘⇧8 / ⌘⇧7. Tab and Shift+Tab indent and outdent.
 - **Add links** — select text and press ⌘K. ⌘K inside an existing link edits or removes it.
 - **Resize images** by dragging their corner, and **move images** by dragging them to a new spot.

@@ -21,7 +21,7 @@
       <div class="agent-pill" id="topAgentPill" hidden><span class="agent-dot" id="topAgentDot"></span><span id="topAgentText"></span></div>
       <button type="button" class="icon-btn" id="theme"></button>
       <button type="button" class="icon-btn" id="handle" data-icon="panel"></button>
-      <button type="button" class="top-send" id="send" disabled>Make changes</button>
+      <button type="button" class="top-send" id="send" disabled>Send feedback</button>
     </div>
   </header>
 
@@ -41,7 +41,6 @@
             <button type="button" id="revert" class="link-btn danger-hover push" hidden>Revert edits</button>
           </div>
           <div id="cards"></div>
-          <div id="editList"></div>
           <div class="save-line" id="saveLine" hidden><span id="saveText"></span></div>
         </section>
 
@@ -60,7 +59,7 @@
           <textarea id="composeText" rows="1" placeholder="Add a comment…" aria-label="Comment"></textarea>
           <div class="box-actions">
             <button type="button" id="dictate" class="icon-btn" hidden></button>
-            <button type="button" id="composeAdd" class="icon-btn accent" data-icon="send" title="Add comment (Enter)" aria-label="Add comment" disabled></button>
+            <button type="button" id="composeAdd" class="icon-btn accent" data-icon="check" title="Add comment (Enter)" aria-label="Add comment" disabled></button>
           </div>
         </div>
         <p class="dictate-status" id="dictateStatus" role="status" hidden></p>

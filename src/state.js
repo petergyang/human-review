@@ -403,8 +403,11 @@ export class Store {
     return Object.values(this.data.pages).flatMap((page) => page.comments.filter((c) => c.waiting && (c.entry || page.key) === entryKey));
   }
 
-  /** One more message under a comment. Writing back on a finished one reopens it. */
-  addMessage(key, id, from, text) {
+  /**
+   * One more message under a comment. Writing back on a finished one reopens it.
+   * With `ask` false the reviewer's words are held for the next Send.
+   */
+  addMessage(key, id, from, text, { ask = true } = {}) {
     let found = null;
     this.update(key, (page) => {
       const done = (page.done || []).find((c) => c.id === id);
@@ -425,10 +428,20 @@ export class Store {
       if (!found) return;
       found.thread = [...(found.thread || []), { from, text, at: Date.now() }];
       delete found.keepOpen;
-      if (from === "user") Object.assign(found, { waiting: true, tries: 0 });
-      else delete found.waiting;
+      if (from === "agent") delete found.waiting;
+      else if (ask) this.markAsked(found);
+      else {
+        delete found.waiting;
+        found.held = true;
+      }
     });
     return found;
+  }
+
+  /** The reviewer wants an answer to this comment now, before anything is changed. */
+  markAsked(comment) {
+    delete comment.held;
+    return Object.assign(comment, { waiting: true, tries: 0 });
   }
 
   /** What the reviewer has typed but not sent, so a closed tab loses nothing. */
@@ -559,7 +572,7 @@ export class Store {
     return this.update(key, (page) => {
       const drop = new Set(ids);
       // Still being talked about: it stays open, and the next batch carries it again.
-      const finished = page.comments.filter((c) => drop.has(c.id) && !c.waiting && !c.keepOpen);
+      const finished = page.comments.filter((c) => drop.has(c.id) && !c.waiting && !c.keepOpen && !c.held);
       page.comments = page.comments.filter((c) => !finished.includes(c));
       // The last round stays on screen as done, so the reviewer can see each fix.
       if (finished.length) page.done = finished;

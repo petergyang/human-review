@@ -55,7 +55,7 @@ export const MCP_TOOLS = [
   {
     name: "get_review_feedback",
     description:
-      "Check or wait for the user in an active human-review session. Returns status 'message' when they wrote a comment to talk about (answer with reply_to_comments, edit nothing), or 'feedback' when they pressed Make changes. Pass wait_seconds=0 for an instant check, or wait_seconds>0 (e.g. 120) to wait.",
+      "Check or wait for the user in an active human-review session. Edit nothing until it returns status 'feedback', which means they pressed the send button. Status 'message' means they want your answer to a comment first: answer with reply_to_comments and do not touch the file. Pass wait_seconds=0 for an instant check, or wait_seconds>0 (e.g. 120) to wait.",
     inputSchema: {
       type: "object",
       additionalProperties: false,

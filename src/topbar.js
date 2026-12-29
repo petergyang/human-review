@@ -237,6 +237,7 @@ const NOTE_STATES = {
   sent: "Saved",
   replying: "Agent is replying…",
   working: "Making this change…",
+  held: "Not sent yet",
   done: "Done",
 };
 /** True when the agent has not read a comment yet, so it can still be reworded. */
