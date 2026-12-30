@@ -29,6 +29,8 @@ beforeEach(() => {
   globalThis.window = dom.window;
   globalThis.document = dom.window.document;
   globalThis.Event = dom.window.Event;
+  // Node 20 has no navigator, and later versions make it read-only.
+  Object.defineProperty(globalThis, "navigator", { value: dom.window.navigator, configurable: true });
   [button, field, status] = ["b", "f", "s"].map((id) => document.getElementById(id));
 });
 afterEach(() => dictation.stop());
