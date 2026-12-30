@@ -350,7 +350,8 @@ export function toastEdit(delivery) {
 /**
  * Dictate into a textarea with the browser's own speech recognition. It runs
  * on this computer when the browser can do that; otherwise `status` says the
- * audio goes to the browser's speech service. `onStop` runs after a dictation
+ * audio goes to the browser's speech service. Setup never holds up listening:
+ * a slow language pack is left to download for next time. `onStop` runs after a dictation
  * that heard something. Returns { stop, active }.
  */
 export function initDictation({ button, field, status, hint = () => "", onStop }) {
@@ -376,20 +377,30 @@ export function initDictation({ button, field, status, hint = () => "", onStop }
     if (was?.heard) onStop?.();
   }
 
-  /** On-device needs a language pack, which the browser fetches once. */
+  /** The promise's value, or undefined if it fails or takes too long. */
+  const within = (ms, promise) =>
+    Promise.race([promise.catch(() => undefined), new Promise((done) => setTimeout(done, ms))]);
+
+  /**
+   * On-device needs a language pack. The browser can report one it already has
+   * as "downloadable" until install() is called, so give install() a moment,
+   * but a real download can take minutes or stall and must not block the mic.
+   */
   async function canRunHere(lang) {
     if (!Recognition.available || !("processLocally" in Recognition.prototype)) return false;
     const options = { langs: [lang], processLocally: true };
     try {
-      const state = await Recognition.available(options);
+      const state = await within(1000, Recognition.available(options));
       if (state === "available") return true;
-      if (state === "unavailable") return false;
-      say("Setting up speech on this computer…");
-      return (await Recognition.install({ langs: [lang] })) === true;
+      if (!state || state === "unavailable") return false;
+      return (await within(1500, Recognition.install(options))) === true;
     } catch {
       return false;
     }
   }
+
+  const listening = (me) =>
+    say(["Listening…", hint(), me.local ? "" : "Your browser may send audio to its speech service."].filter(Boolean).join(" "));
 
   function listen(me) {
     const rec = new Recognition();
@@ -402,12 +413,22 @@ export function initDictation({ button, field, status, hint = () => "", onStop }
     rec.continuous = true;
     rec.interimResults = true;
     if (me.local) rec.processLocally = true;
+    // Fires once the browser has permission to use the mic.
+    rec.onstart = () => {
+      if (run !== me || me.rec !== rec || me.started) return;
+      me.started = true;
+      listening(me);
+    };
     rec.onresult = (e) => {
-      if (run !== me) return;
+      if (run !== me || me.rec !== rec) return;
       me.seen = e.results.length;
       const heard = [...e.results].slice(me.from).map((r) => r[0].transcript.trim()).filter(Boolean).join(" ");
       if (!heard) return;
       me.heard = true;
+      if (me.quiet) {
+        me.quiet = false;
+        listening(me);
+      }
       field.value = me.base + (me.base && !/\s$/.test(me.base) ? " " : "") + heard;
       field.scrollTop = field.scrollHeight;
       me.writing = true;
@@ -415,7 +436,18 @@ export function initDictation({ button, field, status, hint = () => "", onStop }
       me.writing = false;
     };
     rec.onerror = (e) => {
-      if (run !== me || e.error === "no-speech" || e.error === "aborted") return;
+      if (run !== me || me.rec !== rec || e.error === "aborted") return;
+      if (e.error === "no-speech") {
+        if (me.heard) return; // just a pause
+        me.quiet = true;
+        return say("Can't hear anything yet. Check which microphone your browser is using.");
+      }
+      if (me.local && (e.error === "service-not-allowed" || e.error === "language-not-supported")) {
+        // The language pack is not usable after all, so use the browser's service.
+        me.local = false;
+        me.started = false;
+        return listen(me);
+      }
       const blocked = e.error === "not-allowed" || e.error === "service-not-allowed";
       stop(
         blocked ? "Microphone is blocked. Allow it in the address bar, then try again."
@@ -426,7 +458,7 @@ export function initDictation({ button, field, status, hint = () => "", onStop }
     };
     // Browsers end a session after a pause, so carry on until told to stop.
     rec.onend = () => {
-      if (run !== me) return;
+      if (run !== me || me.rec !== rec) return;
       if (Date.now() - me.startedAt < 500) return stop("Dictation stopped. Try again.");
       listen(me);
     };
@@ -444,9 +476,9 @@ export function initDictation({ button, field, status, hint = () => "", onStop }
     button.title = "Stop dictating";
     button.setAttribute("aria-label", "Stop dictating");
     setIcon(button, "stop");
+    say("Starting the microphone. If your browser asks, allow it.");
     me.local = await canRunHere(me.lang);
     if (run !== me) return; // stopped while setting up
-    say(["Listening…", hint(), me.local ? "" : "Your browser may send audio to its speech service."].filter(Boolean).join(" "));
     listen(me);
   }
 
