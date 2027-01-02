@@ -111,3 +111,56 @@ test("the local server refuses strangers", async (t) => {
 });
 
 test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+test("a reviewed page cannot reach the API token through the start screen", async (t) => {
+  const { port, token, dispose } = await start();
+  t.after(() => dispose());
+  const auth = { "x-human-review-token": token };
+  const file = path.join(tmp, "start.html");
+  fs.writeFileSync(file, "<!doctype html><html><body><p>Hi</p></body></html>");
+
+  const opened = JSON.parse((await request(port, { method: "POST", route: "/api/session", headers: auth, body: { file } })).raw);
+  const { path: startPath } = JSON.parse((await request(port, { method: "POST", route: "/api/start", headers: auth })).raw);
+
+  const screen = await request(port, { route: startPath });
+  assert.equal(screen.status, 200);
+  assert.ok(screen.raw.includes(token));
+
+  const guessed = await request(port, { route: `/start/${opened.artifactToken}` });
+  assert.equal(guessed.status, 404, "the secret in a reviewed page's address does not open it");
+  assert.ok(!guessed.raw.includes(token));
+
+  const otherHost = await request(port, { route: startPath, headers: { host: `localhost:${port}` } });
+  assert.equal(otherHost.status, 404, "it is not served where reviewed apps run");
+});
+
+test("the localhost proxy stays on the app's own origin", async (t) => {
+  const serve = async (name) => {
+    const app = http.createServer((req, res) => {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(`<html><body>${name} ${req.url}</body></html>`);
+    });
+    await new Promise((resolve) => app.listen(0, "127.0.0.1", resolve));
+    t.after(() => app.close());
+    return `127.0.0.1:${app.address().port}`;
+  };
+  const app = await serve("reviewed");
+  const other = await serve("elsewhere");
+
+  const { port, token, dispose } = await start();
+  t.after(() => dispose());
+  const opened = JSON.parse(
+    (await request(port, { method: "POST", route: "/api/session", headers: { "x-human-review-token": token }, body: { target: `http://${app}/` } })).raw
+  );
+  const base = `/artifact/${opened.artifactToken}/${opened.key}`;
+  assert.equal((await request(port, { route: `${base}/index.html` })).status, 200);
+
+  const plain = await request(port, { route: `${base}/assets/a.css?v=1` });
+  assert.match(plain.raw, /reviewed \/assets\/a\.css\?v=1/);
+
+  for (const route of [`${base}/http://${other}/x`, `${base}//${other}/x`, `/.//${other}/x`]) {
+    const res = await request(port, { route });
+    assert.match(res.raw, /reviewed/, route);
+    assert.doesNotMatch(res.raw, /elsewhere/, route);
+  }
+});

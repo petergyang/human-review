@@ -137,6 +137,19 @@ async function fetchLocalPage(target, redirects = 0) {
 }
 
 /**
+ * A path on the app under review. The path is set on the app's own origin
+ * rather than resolved against it, because resolving "//host/x" or
+ * "http://host/x" would leave that origin.
+ */
+function appUrl(appPageUrl, pathname, search) {
+  const target = new URL(appPageUrl);
+  target.pathname = pathname.startsWith("/") ? pathname : `/${pathname}`;
+  target.search = search;
+  target.hash = "";
+  return target;
+}
+
+/**
  * Staged localhost pastes are deleted when their batch is acked. A batch that
  * never gets acked (the agent died, the page was pruned) would leave them
  * behind forever, so on start drop every staged file that no live edit or
@@ -208,6 +221,11 @@ export function createServer() {
   );
   /** Unguessable path segment for the artifact route, which the iframe cannot send a header to. */
   const viewToken = runtime.viewToken || crypto.randomBytes(8).toString("hex");
+  /**
+   * The start screen carries the API token, so it has a secret of its own.
+   * Every reviewed page can read viewToken from its address.
+   */
+  const startToken = runtime.startToken || crypto.randomBytes(16).toString("hex");
   /** When an agent last took or answered messages, per entry page. */
   const agentSeen = new Map();
   /** Windows that are gone, and the page each one was on. */
@@ -240,7 +258,7 @@ export function createServer() {
     }));
     try {
       ensureStateDir();
-      atomicWrite(runtimePath(), JSON.stringify({ token, viewToken, sessions: open, past: [...past].slice(-100) }));
+      atomicWrite(runtimePath(), JSON.stringify({ token, viewToken, startToken, sessions: open, past: [...past].slice(-100) }));
       fs.chmodSync(runtimePath(), 0o600);
     } catch {
       // Without it a restart starts fresh; nothing the reviewer wrote is lost.
@@ -1274,7 +1292,7 @@ export function createServer() {
         route.startsWith("/events/");
       if (!ours && !req.headers["x-human-review-token"]) {
         const appPage = appPageFor(req);
-        if (appPage) return proxyToApp(req, res, new URL(`${route}${url.search}`, appPage.url));
+        if (appPage) return proxyToApp(req, res, appUrl(appPage.url, route, url.search));
       }
 
       // Every API route needs the per-run token; static assets and the
@@ -1366,9 +1384,16 @@ export function createServer() {
       }
 
       // --- the start screen: open a file without an agent
-      if (route === "/api/start" && req.method === "POST") return json(res, 200, { path: `/start/${viewToken}` });
+      if (route === "/api/start" && req.method === "POST") {
+        if (!runtime.startToken) {
+          runtime.startToken = startToken;
+          saveRuntime();
+        }
+        return json(res, 200, { path: `/start/${startToken}` });
+      }
 
-      if (route === `/start/${viewToken}`) {
+      // Only on the review shell's host: localhost is where reviewed apps run.
+      if (route === `/start/${startToken}` && host === `127.0.0.1:${port}`) {
         const shell = fs.readFileSync(path.join(here, "start.html"), "utf8");
         res.writeHead(200, { "content-type": MIME[".html"], "cache-control": "no-store" });
         return res.end(shell.replace("__TOKEN__", token));
@@ -1551,7 +1576,7 @@ export function createServer() {
             }
             return serveFile(res, path.join(stateDir(), "pasted", key, name));
           }
-          return proxyToApp(req, res, new URL(`${asset}${url.search}`, page.url));
+          return proxyToApp(req, res, appUrl(page.url, asset, url.search));
         }
         const target = resolveAsset(page.file, asset.split("?")[0]);
         if (!target) {
